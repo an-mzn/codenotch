@@ -101,15 +101,21 @@ final class CostAccountStore: ObservableObject {
 
     private func mutate(_ id: String, _ change: (inout CostAccount) -> Void) {
         guard let i = accounts.firstIndex(where: { $0.id == id }) else { return }
-        change(&accounts[i])
-        let a = accounts[i]
+        var a = accounts[i]
+        change(&a)
+        guard a != accounts[i] else { return }
+        accounts[i] = a
         stored[id] = Stored(billing: a.billing, monthlyPrice: a.monthlyPrice, planTier: a.planTier,
                             planDetectedAt: a.planDetectedAt, creditLimit: a.creditLimit)
         save()
+        CostModels.updateAccount(a)
     }
 
     func setBilling(_ id: String, _ b: CostAccount.Billing) { mutate(id) { $0.billing = b } }
-    func setMonthlyPrice(_ id: String, _ p: Double) { mutate(id) { $0.monthlyPrice = p } }
+    func setMonthlyPrice(_ id: String, _ p: Double) {
+        guard p.isFinite, p >= 0 else { return }
+        mutate(id) { $0.monthlyPrice = p }
+    }
     func setCreditLimit(_ id: String, _ l: Double) { mutate(id) { if $0.creditLimit != l { $0.creditLimit = l } } }
     func setPlan(_ id: String, tier: String) {
         mutate(id) { a in

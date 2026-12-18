@@ -38,7 +38,7 @@ struct CompactSpendPeriod: Hashable {
 @MainActor
 final class CostModel: ObservableObject {
 
-    let account: CostAccount
+    @Published private(set) var account: CostAccount
 
     enum State {
         case unavailable      // no transcripts on this machine — hide the section
@@ -49,6 +49,7 @@ final class CostModel: ObservableObject {
     @Published private(set) var compactSpendUSD: Double?
     @Published private(set) var compactSpendPeriod: CompactSpendPeriod?
     private var compactSpendGeneration = 0
+    private var reloadGeneration = 0
     @Published private(set) var rows: [ProjectCost] = []
     /// What span `rows` covers, named the way the card's tab does. Set with
     /// `rows`, because `range` can change while a reload is still running.
@@ -152,7 +153,13 @@ final class CostModel: ObservableObject {
         if !quotaBacked { quotaBacked = true }
         let win: CostWindow = samples.contains { $0.window == .credits } ? .credits : .weekly
         if allowance != win { allowance = win; if range == .session && win == .credits { range = .weekly } }
-        CostAccountStore.shared.detectPlanIfDue(account.id)
+        if account.provider == "codex", snap.status == .ok, let livePlan = snap.plan?.nonEmptyPlan {
+            // The usage endpoint can reflect a plan change sooner than a
+            // previously issued login token. Preserve the catalog identifier.
+            CostAccountStore.shared.setPlan(account.id, tier: CodexPlan.catalogKey(livePlan))
+        } else {
+            CostAccountStore.shared.detectPlanIfDue(account.id)
+        }
 
         Task.detached(priority: .utility) {
             for s in samples {
@@ -162,8 +169,16 @@ final class CostModel: ObservableObject {
         }
     }
 
+    func updateAccount(_ updated: CostAccount) {
+        guard account != updated else { return }
+        account = updated
+        reload()
+    }
+
     func reload() {
         guard let store else { return }
+        reloadGeneration += 1
+        let generation = reloadGeneration
         refreshCompactSpend()
         let range = (quotaBacked || self.range.window == nil) ? self.range : .month
         let pricer = PriceTable.shared.pricer
@@ -226,6 +241,7 @@ final class CostModel: ObservableObject {
             let done = fresh.presentable()
             let usage = store.tokenUsage()
             await MainActor.run {
+                guard self.reloadGeneration == generation else { return }
                 self.rowsPeriod = period
                 self.rows = done
                 self.state = done.isEmpty ? .waiting : .ready
@@ -284,6 +300,10 @@ enum CostModels {
 
     static var all: [CostModel] {
         CostAccountStore.shared.accounts.compactMap { model(for: $0.id) }
+    }
+
+    static func updateAccount(_ account: CostAccount) {
+        byAccount[account.id]?.updateAccount(account)
     }
 
     static func model(for accountID: String) -> CostModel? {

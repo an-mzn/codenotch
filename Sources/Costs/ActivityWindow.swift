@@ -103,6 +103,7 @@ struct TimelinePane: View {
         .onAppear(perform: load)
         .onChange(of: day) { _ in load() }
         .onChange(of: period) { _ in load() }
+        .onChange(of: accounts.accounts) { _ in load() }
     }
 
     // MARK: Header
@@ -398,9 +399,10 @@ struct TimelinePane: View {
         let allAccounts = accounts.accounts
         let models = CostModels.all.compactMap { m -> (CostAccount, Double, Double?, Int, CostStore)? in
             guard let s = m.store_, let idx = allAccounts.firstIndex(where: { $0.id == m.account.id }) else { return nil }
-            let creditPoint: Double? = (m.creditBacked && m.account.creditLimit != nil)
-                ? m.account.creditLocal(rate: pricer.rate).map { $0 * m.account.creditLimit! / 100 } : nil
-            return (m.account, m.account.monthlyLocal(rate: pricer.rate), creditPoint, idx, s)
+            let account = allAccounts[idx]
+            let creditPoint: Double? = (m.creditBacked && account.creditLimit != nil)
+                ? account.creditLocal(rate: pricer.rate).map { $0 * account.creditLimit! / 100 } : nil
+            return (account, account.monthlyLocal(rate: pricer.rate), creditPoint, idx, s)
         }
         let now = Int(Date().timeIntervalSince1970)
         Task.detached(priority: .userInitiated) {

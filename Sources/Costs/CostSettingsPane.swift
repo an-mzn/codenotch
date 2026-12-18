@@ -18,7 +18,7 @@ struct CostSettingsPane: View {
             }
 
             Section(L10n.t("How the money is worked out")) {
-                Text(L10n.t("Detected from each login once a day. A week of the plan costs the price ÷ 4.35; a project that used 4% of the weekly allowance spent 4% of that. Amounts in \(currencyName), your Mac's currency. Type the amount you actually pay to override the list price."))
+                Text(L10n.t("Detected from each login once a day. Monthly price is used to estimate each project’s share of your subscription. A week costs the monthly price ÷ 4.35. Amounts in \(currencyName), your Mac's currency. Enter your actual invoice amount (with or without the currency symbol) to override the list price. Local checkout and app-store prices can differ. Clear the field to restore the catalog price."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -39,7 +39,7 @@ struct CostSettingsPane: View {
                     }
                 }
                 Button(L10n.t("Refresh now")) { prices.refreshIfDue(force: true); catalog.refreshIfDue(force: true) }
-                Text(L10n.t("Refreshed once a day, no account needed: exchange rate from open.er-api.com, per-token prices from OpenRouter. Plans live in plans.json, editable."))
+                Text(L10n.t("Exchange rates and per-token API prices refresh daily, no account needed. Subscription list prices come from the bundled catalog and editable plans.json. Currency conversions are estimates; billing amounts are set by the provider."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -73,13 +73,11 @@ private struct CostAccountRows: View {
 
         if account.billing == .subscription {
             LabeledContent(L10n.t("Monthly price")) {
-                TextField("", value: Binding(get: { account.monthlyPrice == 0 ? nil : account.monthlyPrice },
-                                             set: { accounts.setMonthlyPrice(account.id, $0 ?? 0) }),
-                          format: .number,
-                          prompt: Text(auto > 0 ? MoneyFormat.string(auto, currency: prices.currency) : "—"))
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 120)
+                MonthlyPriceField(amount: account.monthlyPrice,
+                                  catalogPrice: auto > 0 ? auto : nil,
+                                  currency: prices.currency) { amount in
+                    accounts.setMonthlyPrice(account.id, amount)
+                }
             }
             LabeledContent(L10n.t("Plan")) {
                 Text(planDetail).foregroundStyle(.secondary)
@@ -90,9 +88,72 @@ private struct CostAccountRows: View {
     private var planDetail: String {
         guard let tier = account.planTier else { return L10n.t("Plan not detected yet") }
         let name = catalog.name(for: tier)
-        if let local = catalog.monthly(for: tier, currency: prices.currency, rate: prices.rate) {
-            return L10n.t("\(name) · \(MoneyFormat.string(local, currency: prices.currency))/month (catalog)")
+        if account.monthlyPrice > 0 {
+            return L10n.t("\(name) · \(MoneyFormat.monthly(account.monthlyPrice, currency: prices.currency))/month (entered)")
+        }
+        if let quote = catalog.quote(for: tier, currency: prices.currency, rate: prices.rate) {
+            let amount = MoneyFormat.monthly(quote.amount, currency: prices.currency)
+            return quote.convertedFromUSD
+                ? L10n.t("\(name) · \(amount)/month (converted from USD)")
+                : L10n.t("\(name) · \(amount)/month (catalog)")
         }
         return L10n.t("\(name) · price unknown, set it here")
+    }
+}
+
+
+/// A currency entry stays editable as text while focused, so a leading symbol
+/// and partially typed decimals work just as they do in an invoice.
+private struct MonthlyPriceField: View {
+    let amount: Double
+    let catalogPrice: Double?
+    let currency: String
+    let onCommit: (Double) -> Void
+
+    @State private var text: String
+    @State private var invalid = false
+    @FocusState private var focused: Bool
+
+    init(amount: Double, catalogPrice: Double?, currency: String, onCommit: @escaping (Double) -> Void) {
+        self.amount = amount
+        self.catalogPrice = catalogPrice
+        self.currency = currency
+        self.onCommit = onCommit
+        _text = State(initialValue: amount > 0 ? MoneyFormat.monthly(amount, currency: currency) : "")
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            TextField("", text: $text,
+                      prompt: Text(catalogPrice.map { MoneyFormat.monthly($0, currency: currency) } ?? "—"))
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .focused($focused)
+                .frame(width: 120)
+                .accessibilityLabel(L10n.t("Monthly price"))
+                .onSubmit { commit() }
+                .onChange(of: focused) { wasFocused, isFocused in
+                    if wasFocused && !isFocused { commit() }
+                }
+                .onChange(of: text) { invalid = false }
+                .onChange(of: amount) { _, updated in
+                    if !focused { text = updated > 0 ? MoneyFormat.monthly(updated, currency: currency) : "" }
+                }
+            if invalid {
+                Text(L10n.t("Enter a valid \(currency) amount"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func commit() {
+        guard let price = MoneyFormat.parseMonthly(text, currency: currency) else {
+            invalid = true
+            return
+        }
+        text = price > 0 ? MoneyFormat.monthly(price, currency: currency) : ""
+        invalid = false
+        if price != amount { onCommit(price) }
     }
 }

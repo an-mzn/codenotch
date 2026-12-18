@@ -1,5 +1,38 @@
 import Foundation
 
+/// OpenAI exposes machine-readable plan identifiers in account and usage
+/// payloads. Keep those identifiers for storage, and use the marketed names
+/// when displaying them or looking up the subscription catalog.
+enum CodexPlan {
+    static func catalogKey(_ tier: String) -> String {
+        let compact = tier.lowercased().filter { $0.isLetter || $0.isNumber }
+        switch compact {
+        case "prolite", "pro100": return "prolite"
+        case "pro", "pro200": return "pro"
+        case "pro500": return "pro500"
+        case "free", "go", "plus", "team", "business", "enterprise", "edu": return compact
+        default: return tier
+        }
+    }
+
+    static func marketedName(_ tier: String) -> String? {
+        switch catalogKey(tier) {
+        case "free": return "Free"
+        case "go": return "Go"
+        case "plus": return "Plus"
+        case "prolite": return "Pro 100"
+        case "pro": return "Pro 200"
+        case "pro500": return "Pro 500"
+        default: return nil
+        }
+    }
+
+    static func displayName(_ tier: String?) -> String? {
+        guard let tier = tier?.nonEmptyPlan else { return nil }
+        return marketedName(tier) ?? tier
+    }
+}
+
 /// Account-wide Codex activity returned by the Codex profile endpoint.
 ///
 /// `/wham/profiles/me` reports token totals in daily buckets and account-level

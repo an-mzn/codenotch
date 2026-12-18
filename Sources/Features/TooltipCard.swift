@@ -781,7 +781,8 @@ struct ProviderLimitsContent: View {
                           // for the tier line. The notch never reaches this:
                           // it makes a cell per model and none at all for a
                           // runtime that has none.
-                          subtitle: snapshot.plan ?? runtimeSummary,
+                          subtitle: (snapshot.id == "codex" || snapshot.id.hasPrefix("codex-")
+                                     ? CodexPlan.displayName(snapshot.plan) : snapshot.plan) ?? runtimeSummary,
                           note: activityNote ?? (snapshot.localModel?.brand != nil ? snapshot.displayName : readingAge),
                           accessory: headerAccessory) {
                 ProviderGlyphView(glyph: snapshot.glyph, customIconFilename: snapshot.customIconFilename)

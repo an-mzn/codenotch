@@ -126,7 +126,7 @@ actor CodexRemoteProvider: UsageProvider {
             // The weekly ring is the account weekly, never Spark's own weekly.
             weeklyID: "secondary",
             tokenUsage: profileUsage,
-            plan: CodexUsage.plan(from: data) ?? account()?.plan?.nonEmptyPlan,
+            plan: CodexPlan.displayName(CodexUsage.plan(from: data) ?? account()?.plan),
             resetCredits: await resetCredits
         )
     }

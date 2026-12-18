@@ -212,6 +212,60 @@ enum MoneyFormat {
         f.locale = L10n.locale
         return f.string(from: NSNumber(value: amount)) ?? String(format: "%.2f %@", amount, currency)
     }
+    /// Monthly subscription prices retain the pennies on a provider invoice.
+    static func monthly(_ amount: Double, currency: String, locale: Locale = .current) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .currency
+        formatter.currencyCode = currency
+        formatter.minimumFractionDigits = amount == amount.rounded() ? 0 : 2
+        formatter.maximumFractionDigits = 2
+        return formatter.string(from: NSNumber(value: amount)) ?? "\(amount) \(currency)"
+    }
+
+    /// Accept a plain number or a price bearing the current currency symbol
+    /// or ISO code. Clearing the field returns to the catalog price.
+    static func parseMonthly(_ text: String, currency: String, locale: Locale = .current) -> Double? {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        var input = text.trimmingCharacters(in: whitespace)
+        if input.isEmpty { return 0 }
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .currency
+        formatter.currencyCode = currency
+        let affixes = [formatter.currencySymbol ?? "", currency].filter { !$0.isEmpty }
+        for affix in affixes {
+            if input.lowercased().hasPrefix(affix.lowercased()) {
+                input = String(input.dropFirst(affix.count)).trimmingCharacters(in: whitespace)
+                break
+            }
+            if input.lowercased().hasSuffix(affix.lowercased()) {
+                input = String(input.dropLast(affix.count)).trimmingCharacters(in: whitespace)
+                break
+            }
+        }
+        let decimal = formatter.currencyDecimalSeparator ?? formatter.decimalSeparator ?? "."
+        let group = formatter.currencyGroupingSeparator ?? formatter.groupingSeparator ?? ","
+        let parts = input.components(separatedBy: decimal)
+        guard parts.count <= 2 else { return nil }
+        let whole = parts[0]
+        if !group.isEmpty && whole.contains(group) {
+            let groups = whole.components(separatedBy: group)
+            guard let first = groups.first, (1...3).contains(first.count),
+                  groups.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
+                  groups.dropFirst().allSatisfy({ $0.count == 3 }) else { return nil }
+        }
+        let digits = whole.replacingOccurrences(of: group, with: "")
+        let fraction = parts.count == 2 ? parts[1] : ""
+        guard !digits.isEmpty || !fraction.isEmpty,
+              digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              fraction.count <= 2,
+              fraction.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Double((digits.isEmpty ? "0" : digits) + (parts.count == 2 ? "." + fraction : "")),
+              value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
     /// Compact figures always use the US dollar symbol.
     static func usd(_ amount: Double) -> String {
         let formatter = NumberFormatter()
@@ -289,7 +343,18 @@ struct CostEstimator: Sendable {
 final class PlanCatalog: ObservableObject {
     static let shared = PlanCatalog()
 
-    struct Plan { var name: String; var prices: [String: Double]; var creditUSD: Double? }
+    struct Plan: Equatable { var name: String; var prices: [String: Double]; var creditUSD: Double? }
+
+    struct Quote: Equatable {
+        let amount: Double
+        let convertedFromUSD: Bool
+    }
+
+    private static let bundledPlans: [String: Plan] = {
+        guard let url = Bundle.main.url(forResource: "plans", withExtension: "json"),
+              let data = try? Data(contentsOf: url) else { return [:] }
+        return decode(data) ?? [:]
+    }()
     @Published private(set) var plans: [String: Plan] = [:]
     @Published private(set) var updatedAt: Date?
 
@@ -317,21 +382,42 @@ final class PlanCatalog: ObservableObject {
     }
 
     private func load() {
+        plans = Self.bundledPlans
         guard let data = try? Data(contentsOf: Self.fileURL) else { return }
         apply(data)
         updatedAt = (try? FileManager.default.attributesOfItem(atPath: Self.fileURL.path))?[.modificationDate] as? Date
     }
 
     private func apply(_ data: Data) {
+        guard let local = Self.decode(data) else { return }
+        plans = Self.merged(bundled: Self.bundledPlans, local: local)
+    }
+
+    static func decode(_ data: Data) -> [String: Plan]? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let list = root["plans"] as? [String: [String: Any]] else { return }
+              let list = root["plans"] as? [String: [String: Any]] else { return nil }
         var out: [String: Plan] = [:]
         for (tier, d) in list {
             let prices = (d["prices"] as? [String: Any])?.compactMapValues { ($0 as? Double) ?? ($0 as? Int).map(Double.init) } ?? [:]
-            out[tier] = Plan(name: d["name"] as? String ?? tier, prices: prices,
-                             creditUSD: (d["credit_usd"] as? Double) ?? (d["credit_usd"] as? Int).map(Double.init))
+            out[CodexPlan.catalogKey(tier)] = Plan(name: d["name"] as? String ?? tier,
+                                                  prices: prices.filter { $0.value.isFinite && $0.value >= 0 },
+                                                  creditUSD: (d["credit_usd"] as? Double) ?? (d["credit_usd"] as? Int).map(Double.init))
         }
-        plans = out
+        return out
+    }
+
+    /// Existing installations may have an older editable catalog on disk.
+    /// Add new plans and currency entries while retaining user overrides.
+    static func merged(bundled: [String: Plan], local: [String: Plan]) -> [String: Plan] {
+        var result = bundled
+        for (tier, plan) in local {
+            var combined = result[tier] ?? plan
+            combined.name = CodexPlan.marketedName(tier) ?? plan.name
+            combined.prices.merge(plan.prices) { _, override in override }
+            combined.creditUSD = plan.creditUSD ?? combined.creditUSD
+            result[tier] = combined
+        }
+        return result
     }
 
     /// Re-read a remote catalog at most once a day, when one is configured.
@@ -350,17 +436,26 @@ final class PlanCatalog: ObservableObject {
     }
 
     func name(for tier: String) -> String {
-        plans[tier]?.name ?? tier.replacingOccurrences(of: "default_claude_", with: "").replacingOccurrences(of: "_", with: " ").capitalized
+        CodexPlan.marketedName(tier) ?? plans[CodexPlan.catalogKey(tier)]?.name
+            ?? tier.replacingOccurrences(of: "default_claude_", with: "").replacingOccurrences(of: "_", with: " ").capitalized
     }
 
-    /// Monthly list price in `currency` when the catalog has it, else the USD
-    /// price converted at `rate` (nil when neither is possible).
-    func monthly(for tier: String, currency: String, rate: Double) -> Double? {
-        guard let plan = plans[tier] else { return nil }
-        if let local = plan.prices[currency] { return local }
-        if let usd = plan.prices["USD"], rate > 0 { return usd * rate }
+    /// Prefer an explicitly listed local price to a currency conversion.
+    func quote(for tier: String, currency: String, rate: Double) -> Quote? {
+        Self.quote(for: tier, currency: currency, rate: rate, plans: plans)
+    }
+
+    static func quote(for tier: String, currency: String, rate: Double, plans: [String: Plan]) -> Quote? {
+        guard let plan = plans[CodexPlan.catalogKey(tier)] else { return nil }
+        if let local = plan.prices[currency] { return Quote(amount: local, convertedFromUSD: false) }
+        if let usd = plan.prices["USD"], rate > 0 { return Quote(amount: usd * rate, convertedFromUSD: true) }
         return nil
     }
-    func usd(for tier: String) -> Double? { plans[tier]?.prices["USD"] }
-    func creditUSD(for tier: String) -> Double? { plans[tier]?.creditUSD }
+
+    func monthly(for tier: String, currency: String, rate: Double) -> Double? {
+        quote(for: tier, currency: currency, rate: rate)?.amount
+    }
+
+    func usd(for tier: String) -> Double? { plans[CodexPlan.catalogKey(tier)]?.prices["USD"] }
+    func creditUSD(for tier: String) -> Double? { plans[CodexPlan.catalogKey(tier)]?.creditUSD }
 }

@@ -46,6 +46,66 @@ final class CostTests: XCTestCase {
         XCTAssertEqual(api.cost(at: 10, weight: 1, model: "claude-opus-5", input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0) ?? 0, 150, accuracy: 0.01)
     }
 
+    func testMonthlyPriceAcceptsCurrencySymbolsAndPreservesPence() {
+        let uk = Locale(identifier: "en_GB")
+        XCTAssertEqual(MoneyFormat.parseMonthly("£89", currency: "GBP", locale: uk), 89)
+        XCTAssertEqual(MoneyFormat.parseMonthly("89.50", currency: "GBP", locale: uk), 89.5)
+        XCTAssertEqual(MoneyFormat.parseMonthly("GBP 1,234.56", currency: "GBP", locale: uk), 1234.56)
+        XCTAssertEqual(MoneyFormat.parseMonthly("19.99 £", currency: "GBP", locale: uk), 19.99)
+        XCTAssertEqual(MoneyFormat.parseMonthly("", currency: "GBP", locale: uk), 0)
+        XCTAssertNil(MoneyFormat.parseMonthly("$89", currency: "GBP", locale: uk))
+        XCTAssertNil(MoneyFormat.parseMonthly("£89oops", currency: "GBP", locale: uk))
+        XCTAssertNil(MoneyFormat.parseMonthly("£-89", currency: "GBP", locale: uk))
+        XCTAssertNil(MoneyFormat.parseMonthly("£1,2", currency: "GBP", locale: uk))
+        XCTAssertEqual(MoneyFormat.monthly(19.99, currency: "GBP", locale: uk), "£19.99")
+        XCTAssertEqual(MoneyFormat.monthly(89, currency: "GBP", locale: uk), "£89")
+    }
+
+    @MainActor
+    func testPlanCatalogAddsCurrentUKPricesToAnExistingCatalog() throws {
+        let bundleURL = try XCTUnwrap(Bundle.main.url(forResource: "plans", withExtension: "json"))
+        let bundled = try XCTUnwrap(PlanCatalog.decode(Data(contentsOf: bundleURL)))
+        let old = try XCTUnwrap(PlanCatalog.decode(Data("""
+        {"plans":{"plus":{"name":"Plus","prices":{"USD":20}},
+                  "pro":{"name":"Pro","prices":{"USD":200}},
+                  "custom":{"name":"Custom","prices":{"GBP":42}}}}
+        """.utf8)))
+        let plans = PlanCatalog.merged(bundled: bundled, local: old)
+        XCTAssertEqual(CodexPlan.displayName("prolite"), "Pro 100")
+        XCTAssertEqual(CodexPlan.displayName("pro"), "Pro 200")
+        XCTAssertEqual(CodexPlan.displayName("pro_500"), "Pro 500")
+        XCTAssertEqual(plans["pro"]?.name, "Pro 200")
+        XCTAssertEqual(PlanCatalog.quote(for: "Pro 100", currency: "GBP", rate: 0.78, plans: plans),
+                       .init(amount: 89, convertedFromUSD: false))
+        XCTAssertEqual(PlanCatalog.quote(for: "plus", currency: "GBP", rate: 0.78, plans: plans),
+                       .init(amount: 20, convertedFromUSD: false))
+        XCTAssertEqual(PlanCatalog.quote(for: "pro200", currency: "GBP", rate: 0.78, plans: plans),
+                       .init(amount: 200, convertedFromUSD: false))
+        XCTAssertEqual(PlanCatalog.quote(for: "pro500", currency: "EUR", rate: 0.9, plans: plans),
+                       .init(amount: 450, convertedFromUSD: true))
+        XCTAssertEqual(plans["custom"]?.prices["GBP"], 42)
+
+        let custom = try XCTUnwrap(PlanCatalog.decode(Data("""
+        {"plans":{"pro100":{"name":"Pro 100","prices":{"GBP":88.90}}}}
+        """.utf8)))
+        let overridden = PlanCatalog.merged(bundled: plans, local: custom)
+        XCTAssertEqual(PlanCatalog.quote(for: "prolite", currency: "GBP", rate: 0.78, plans: overridden)?.amount, 88.90)
+    }
+
+    @MainActor
+    func testCostModelUsesUpdatedBillingAccount() {
+        let account = CostAccount(id: "fixture-cost", provider: "codex", name: "Fixture",
+                                  configDirectory: FileManager.default.temporaryDirectory)
+        let model = CostModel(account: account)
+        var updated = account
+        updated.monthlyPrice = 89.50
+        updated.planTier = "prolite"
+        model.updateAccount(updated)
+        XCTAssertEqual(model.account.monthlyPrice, 89.50)
+        XCTAssertEqual(model.account.planName, "Pro 100")
+        XCTAssertEqual(model.account.monthlyLocal(rate: 0.78), 89.50)
+    }
+
     func testCompactSpendUsesTheReportedResetWindowInDollars() throws {
         let now = Date(timeIntervalSince1970: 2_000_000)
         let reset = now.addingTimeInterval(3 * 86400)

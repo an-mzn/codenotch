@@ -20,7 +20,7 @@ struct ProviderAccount: Equatable {
 
     /// One line for the settings row.
     var summary: String {
-        [label, plan.map { $0.capitalized }, L10n.t("via \(source)")]
+        [label, source.hasPrefix("Codex") ? CodexPlan.displayName(plan)?.capitalized : plan?.capitalized, L10n.t("via \(source)")]
             .compactMap { $0 }
             .joined(separator: " · ")
     }
