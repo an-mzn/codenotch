@@ -310,7 +310,7 @@ final class TooltipRenderTests: XCTestCase {
     }
 
     func testCodexCardRendersAccountActivity() throws {
-        let usage = CodexTokenUsage(
+        var usage = CodexTokenUsage(
             summary: .init(lifetimeTokens: 280_000, peakDailyTokens: 150_000,
                             longestRunningTurnSeconds: 4020,
                             currentStreakDays: 2, longestStreakDays: 11),
@@ -320,6 +320,7 @@ final class TooltipRenderTests: XCTestCase {
                 .init(startDate: "2026-09-08", tokens: 40_000)
             ]
         )
+        usage.estimatedOnsiteWaterLitres = 8.4
         let snapshot = ProviderSnapshot(
             id: "codex", displayName: "Codex", glyph: .openai,
             fidelity: .official, status: .ok,
@@ -334,14 +335,15 @@ final class TooltipRenderTests: XCTestCase {
         let view = TooltipCard(snapshot: snapshot, now: now)
             .padding(20)
             .background(Color.black)
+            .environment(\.colorScheme, .dark)
 
         let renderer = ImageRenderer(content: view)
         renderer.scale = 3
         let image = try XCTUnwrap(renderer.nsImage)
         XCTAssertGreaterThan(
             image.size.height,
-            NotchLayout.cardHeight(windowCount: 2) + NotchLayout.codexChartHeight,
-            "the account activity section was not included in the rendered card"
+            NotchLayout.cardHeight(windowCount: 2) + NotchLayout.codexChartHeight + NotchLayout.codexWaterMetricHeight,
+            "the account activity and water estimate were not included in the rendered card"
         )
 
         if let path = ProcessInfo.processInfo.environment["CODEX_TOOLTIP_RENDER_PATH"] {

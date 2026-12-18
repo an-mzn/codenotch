@@ -30,8 +30,9 @@ final class CostIndexer {
         var model = ""
         var totals: [Int]?
         var lastKey: String?
+        var rootTurnID: String?
     }
-    private static let codexFormatVersion = 2
+    private static let codexFormatVersion = 3
     private var codexContext: [String: CodexContext] = [:]
     private var codexCleanupKeys: Set<String> = []
     private let queue = DispatchQueue(label: "com.vinz.codenotch.costs.indexer", qos: .utility)
@@ -317,7 +318,7 @@ final class CostIndexer {
     //        {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{…}}}}.
     // Only the token counts become events; the other two feed the per-file context.
 
-    private static let codexMarkers: [[UInt8]] = [Array("token_count".utf8), Array("session_meta".utf8), Array("turn_context".utf8)]
+    private static let codexMarkers: [[UInt8]] = [Array("token_count".utf8), Array("session_meta".utf8), Array("turn_context".utf8), Array("task_started".utf8)]
 
     /// Recover the last model and cumulative token counter when resuming an
     /// existing rollout. The head carries identity; read backward in bounded
@@ -339,7 +340,8 @@ final class CostIndexer {
         var end = offset
         var foundModel = false
         var foundTotals = false
-        while end > 0 && (!foundModel || !foundTotals) {
+        var foundRoot = false
+        while end > 0 && (!foundModel || !foundTotals || !foundRoot) {
             let start = max(0, end - 1024 * 1024)
             do { try handle.seek(toOffset: UInt64(start)) } catch { break }
             let chunk = handle.readData(ofLength: end - start)
@@ -350,6 +352,11 @@ final class CostIndexer {
                 }
                 guard relevant, let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
                       let payload = record["payload"] as? [String: Any] else { continue }
+                let type = payload["type"] as? String ?? record["type"] as? String
+                if !foundRoot, type == "turn_context" || type == "task_started" {
+                    context.rootTurnID = payload["root_turn_id"] as? String ?? payload["turn_id"] as? String
+                    foundRoot = true
+                }
                 if !foundModel, record["type"] as? String == "turn_context" || payload["type"] as? String == "turn_context" {
                     if let model = payload["model"] as? String, !model.isEmpty {
                         context.model = model
@@ -363,7 +370,7 @@ final class CostIndexer {
                     context.totals = total
                     foundTotals = true
                 }
-                if foundModel && foundTotals { break }
+                if foundModel && foundTotals && foundRoot { break }
             }
             if start == 0 { break }
             // Overlap a few bytes so a small metadata line crossing a chunk
@@ -396,7 +403,10 @@ final class CostIndexer {
         }
         // Only structured model metadata is authoritative; arbitrary tool
         // output or user text containing a "model" field is not.
-        if type == "turn_context" || payload["type"] as? String == "turn_context" {
+        if type == "turn_context" || payload["type"] as? String == "turn_context"
+            || payload["type"] as? String == "task_started" {
+            if let root = payload["root_turn_id"] as? String ?? payload["turn_id"] as? String,
+               !root.isEmpty { context.rootTurnID = root }
             if let cwd = payload["cwd"] as? String, !cwd.isEmpty { context.cwd = cwd }
             if let model = payload["model"] as? String, !model.isEmpty { context.model = model }
             codexContext[path] = context
@@ -436,7 +446,7 @@ final class CostIndexer {
             project: projectRoot(for: cwd, folder: ""), cwd: cwd, branch: nil,
             model: context.model.isEmpty ? "codex" : context.model,
             input: max(0, inputAll - cached - cacheWrite), output: output,
-            cacheRead: cached, cacheWrite: cacheWrite, ccVersion: nil))
+            cacheRead: cached, cacheWrite: cacheWrite, ccVersion: nil, rootTurnID: context.rootTurnID))
     }
 
     private func int(_ any: Any?) -> Int? {

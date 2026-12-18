@@ -31,7 +31,7 @@ Changes in this fork include:
 - Screenshot selection keeps the active hover card open.
 - An integrated quick settings panel with a token-cost summary and access to the original advanced settings.
 
-Costs derived from locally recorded token usage are estimates at Standard API rates, with model-specific caching and long-context prices. OpenAI’s public pricing catalog is refreshed daily, and the remaining allowance estimate adapts to recent comparable reset cycles. Actual provider-reported monetary balances are used where available. Neither the transcript contents nor account information are sent to the pricing service.
+Costs derived from locally recorded token usage are estimates at Standard API rates, with model-specific caching and long-context prices. OpenAI’s public pricing catalog is refreshed daily, and the remaining allowance estimate adapts to recent comparable reset cycles. Actual provider-reported monetary balances are used where available. Neither the transcript contents nor account information are sent to the pricing service. The Codex detail card also includes an estimated lifetime onsite water figure, extrapolated from locally observed tokens per root interaction and the mean of 0.97 mL per query in [OpenAI’s December 2026 study](https://cdn.openai.com/pdf/inference-energy-and-water-use.pdf#page=11). It excludes electricity-generation and training water.
 
 The customised version is built from source. On macOS with Xcode and XcodeGen installed:
 

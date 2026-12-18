@@ -44,6 +44,7 @@ struct UsageEvent {
     var cacheRead: Int
     var cacheWrite: Int
     var ccVersion: String?
+    var rootTurnID: String? = nil
 }
 
 struct CompactSpendBreakdown: Equatable {
@@ -167,7 +168,8 @@ final class CostStore {
           output      INTEGER NOT NULL,
           cache_read  INTEGER NOT NULL,
           cache_write INTEGER NOT NULL,
-          cc_version  TEXT
+          cc_version  TEXT,
+          root_turn_id TEXT
         );
         CREATE INDEX IF NOT EXISTS ix_event_ts ON usage_event(ts);
         CREATE INDEX IF NOT EXISTS ix_event_project_ts ON usage_event(project, ts);
@@ -216,6 +218,7 @@ final class CostStore {
         // Databases from 0.6.0-dev predate resets_at; a no-op once the column exists.
         exec("ALTER TABLE quota_sample ADD COLUMN resets_at INTEGER;")
         exec("ALTER TABLE file_cursor ADD COLUMN format_version INTEGER NOT NULL DEFAULT 0;")
+        exec("ALTER TABLE usage_event ADD COLUMN root_turn_id TEXT;")
         return true
     }
 
@@ -300,15 +303,16 @@ final class CostStore {
             }
             let sql = """
             INSERT INTO usage_event
-              (dedupe_key, ts, session_id, project, cwd, branch, model, input, output, cache_read, cache_write, cc_version)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+              (dedupe_key, ts, session_id, project, cwd, branch, model, input, output, cache_read, cache_write, cc_version, root_turn_id)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
             ON CONFLICT(dedupe_key) DO UPDATE SET
               ts          = MAX(usage_event.ts,          excluded.ts),
               input       = MAX(usage_event.input,       excluded.input),
               output      = MAX(usage_event.output,      excluded.output),
               cache_read  = MAX(usage_event.cache_read,  excluded.cache_read),
               cache_write = MAX(usage_event.cache_write, excluded.cache_write),
-              model = CASE WHEN excluded.model != 'codex' THEN excluded.model ELSE usage_event.model END;
+              model = CASE WHEN excluded.model != 'codex' THEN excluded.model ELSE usage_event.model END,
+              root_turn_id = COALESCE(excluded.root_turn_id, usage_event.root_turn_id);
             """
             guard let st = prepare(sql) else { return }
             do {
@@ -326,6 +330,7 @@ final class CostStore {
                     sqlite3_bind_int64(st, 10, Int64(e.cacheRead))
                     sqlite3_bind_int64(st, 11, Int64(e.cacheWrite))
                     bind(st, 12, e.ccVersion)
+                    bind(st, 13, e.rootTurnID)
                     guard sqlite3_step(st) == SQLITE_DONE else { return }
                     sqlite3_reset(st)
                 }

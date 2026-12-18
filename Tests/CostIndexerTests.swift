@@ -62,7 +62,7 @@ final class CostIndexerTests: XCTestCase {
         }
         let head = """
         {"type":"session_meta","payload":{"id":"fixture-session","cwd":"/fixture"}}
-        {"type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/fixture"}}
+        {"type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/fixture","root_turn_id":"fixture-root-one"}}
         """ + "\n"
         let first = "2026-12-01T10:00:00.000Z"
         let duplicate = "2026-12-01T10:00:01.000Z"
@@ -85,13 +85,16 @@ final class CostIndexerTests: XCTestCase {
         var indexer: CostIndexer? = try XCTUnwrap(CostIndexer(store: store, root: dir, format: .codex))
         scan(try XCTUnwrap(indexer))
         XCTAssertEqual(store.stats().events, 2)
-        XCTAssertEqual(store.fileCursor(file.path)?.formatVersion, 2)
+        XCTAssertEqual(store.fileCursor(file.path)?.formatVersion, 3)
         indexer = nil
         try append(token("2026-12-01T10:00:03.000Z", total: 200)
             + token("2026-12-01T10:00:04.000Z", total: 300), to: file)
         let resumed = try XCTUnwrap(CostIndexer(store: store, root: dir, format: .codex))
         scan(resumed)
         XCTAssertEqual(store.stats().events, 3)
+        let calibration = try XCTUnwrap(store.waterQueryCalibration())
+        XCTAssertEqual(calibration.rootTurns, 1)
+        XCTAssertEqual(calibration.tokens, 330)
         let prices = [ModelPrice(model: "gpt-6.2-sol", input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5)]
         let spend = store.compactSpendBreakdown(from: 0, to: Int(Date().timeIntervalSince1970),
                                                 pricer: Pricer(prices: prices, rate: 1))

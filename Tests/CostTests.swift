@@ -46,6 +46,30 @@ final class CostTests: XCTestCase {
         XCTAssertEqual(api.cost(at: 10, weight: 1, model: "claude-opus-5", input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0) ?? 0, 150, accuracy: 0.01)
     }
 
+    func testLifetimeWaterEstimateUsesMeanOnsiteWaterPerRootInteraction() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try XCTUnwrap(CostStore(url: folder.appendingPathComponent("water.sqlite")))
+        let events = (0..<20).map { index in
+            UsageEvent(ts: index + 1, sessionId: "fixture-session", dedupeKey: "fixture-\(index)",
+                       project: "/fixture", cwd: "/fixture", branch: nil, model: "gpt-6.2-sol",
+                       input: 4_000, output: 500, cacheRead: 500, cacheWrite: 0, ccVersion: nil,
+                       rootTurnID: "root-\(index / 2)")
+        }
+        store.commit(events: events, path: "/fixture/rollout.jsonl", inode: 1, size: 1, offset: 1, mtime: 0)
+        let calibration = try XCTUnwrap(store.waterQueryCalibration())
+        XCTAssertEqual(calibration.tokens, 100_000)
+        XCTAssertEqual(calibration.rootTurns, 10)
+        let litres = try XCTUnwrap(calibration.lifetimeLitres(for: 1_000_000))
+        XCTAssertEqual(litres, 0.097, accuracy: 0.00001)
+        XCTAssertEqual(WaterQueryCalibration.format(litres, locale: Locale(identifier: "en_GB")), "≈ 97 mL")
+        XCTAssertNil(WaterQueryCalibration(tokens: 1000, rootTurns: 2).lifetimeLitres(for: 1_000_000))
+        XCTAssertEqual(WaterQueryCalibration.format(nil), "—")
+        let base = NotchLayout.cardHeight(windowCount: 2, hasTokenUsage: true)
+        let water = NotchLayout.cardHeight(windowCount: 2, hasTokenUsage: true, hasLifetimeWater: true)
+        XCTAssertEqual(water - base, NotchLayout.codexWaterMetricHeight, accuracy: 0.001)
+    }
+
     func testOfficialModelPricingTakesPriorityAndMatchesDottedNames() throws {
         let document = """
         ### Standard pricing data

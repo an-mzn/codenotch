@@ -104,6 +104,7 @@ final class CostModel: ObservableObject {
     /// Tokens per day and the summary the card's chart reads, from the
     /// transcripts; Codex brings its own from the server.
     @Published private(set) var tokenUsage: CodexTokenUsage?
+    @Published private(set) var waterCalibration: WaterQueryCalibration?
     @Published private(set) var state: State = .unavailable
     /// False for plans with no rolling limits (credit-based seats): the session
     /// and week views need limit samples, so only month and all-time apply.
@@ -304,12 +305,14 @@ final class CostModel: ObservableObject {
             }
             let done = fresh.presentable()
             let usage = store.tokenUsage()
+            let water = account.provider == "codex" && account.billing == .subscription ? store.waterQueryCalibration() : nil
             await MainActor.run {
                 guard self.reloadGeneration == generation else { return }
                 self.rowsPeriod = period
                 self.rows = done
                 self.state = done.isEmpty ? .waiting : .ready
                 if self.tokenUsage != usage { self.tokenUsage = usage }
+                if self.waterCalibration != water { self.waterCalibration = water }
             }
         }
     }
@@ -396,6 +399,7 @@ enum CostModels {
         }
         subs[accountID] = [
             m.$compactEstimate.dropFirst().sink { _ in anyChange.send() },
+            m.$waterCalibration.dropFirst().sink { _ in anyChange.send() },
             m.$rows.dropFirst().sink { _ in anyChange.send() },
             m.$isExpanded.dropFirst().sink { _ in anyChange.send() },
         ]

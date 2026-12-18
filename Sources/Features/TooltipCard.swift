@@ -930,6 +930,7 @@ private struct CodexMetric: Identifiable {
     let id: String
     let value: String
     let label: String
+    var explanation: String? = nil
 }
 
 private struct CodexMetricList: View {
@@ -955,9 +956,11 @@ private struct CodexMetricList: View {
                         .monospacedDigit()
                 }
                 .frame(height: NotchLayout.codexMetricRowHeight)
+                .help(metric.explanation ?? "")
             }
         }
-        .frame(height: NotchLayout.codexMetricHeight)
+        .frame(height: NotchLayout.codexMetricHeight
+               + (metrics.count > 5 ? NotchLayout.codexWaterMetricHeight : 0))
     }
 }
 
@@ -1069,6 +1072,7 @@ private struct UsageResetCreditsSection: View {
 private struct CodexUsageSection: View {
     let usage: CodexTokenUsage
     let now: Date
+    var showsLifetimeWater = false
 
     private var buckets: [CodexTokenUsage.DailyBucket] {
         usage.last30Days(now: now)
@@ -1084,9 +1088,16 @@ private struct CodexUsageSection: View {
 
     private var metrics: [CodexMetric] {
         let summary = usage.summary
-        return [
+        var result = [
             CodexMetric(id: "lifetime", value: UsageFormat.tokens(summary?.lifetimeTokens),
-                        label: L10n.t("Lifetime tokens")),
+                        label: L10n.t("Lifetime tokens"))
+        ]
+        if showsLifetimeWater {
+            result.append(CodexMetric(id: "water", value: WaterQueryCalibration.format(usage.estimatedOnsiteWaterLitres),
+                                      label: L10n.t("Lifetime water (est.)"),
+                                      explanation: L10n.t("Estimated onsite water only, based on local root turns per token and OpenAI’s mean 0.97 mL per query (Inference Water and Energy Use, December 2026). Electricity generation and training are excluded.")))
+        }
+        result += [
             CodexMetric(id: "peak", value: UsageFormat.tokens(summary?.peakDailyTokens),
                         label: L10n.t("Peak tokens")),
             CodexMetric(id: "longest", value: UsageFormat.duration(
@@ -1096,6 +1107,7 @@ private struct CodexUsageSection: View {
             CodexMetric(id: "longest-streak", value: UsageFormat.days(
                 summary?.longestStreakDays), label: L10n.t("Longest streak"))
         ]
+        return result
     }
 
     var body: some View {
@@ -1332,7 +1344,7 @@ struct ProviderDetailContent: View {
                     UsageResetCreditsSection(credits: resetCredits, now: now)
                 }
                 if let tokenUsage = snapshot.tokenUsage {
-                    CodexUsageSection(usage: tokenUsage, now: now)
+                    CodexUsageSection(usage: tokenUsage, now: now, showsLifetimeWater: snapshot.showsLifetimeWater)
                 } else if let history = snapshot.customUsageHistory {
                     CodexUsageSection(usage: history.codexUsage, now: now)
                 }
@@ -1412,6 +1424,7 @@ struct TooltipCard: View {
             statusMessage: snapshot.statusMessage,
             blockMessage: snapshot.block?.summary(now: now),
             hasTokenUsage: snapshot.tokenUsage != nil || snapshot.customUsageHistory != nil,
+            hasLifetimeWater: snapshot.showsLifetimeWater,
             hasPlan: snapshot.plan != nil,
             hasResetCredits: snapshot.availableResetCredits(at: now) != nil,
             localModelName: snapshot.localModel?.name,

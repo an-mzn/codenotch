@@ -1463,6 +1463,10 @@ final class NotchViewModel: ObservableObject {
         snapshots.contains { $0.tokenUsage != nil }
     }
 
+    private var hasLifetimeWater: Bool {
+        snapshots.contains(where: \.showsLifetimeWater)
+    }
+
     private var hasPlan: Bool {
         snapshots.contains { $0.plan != nil }
     }
@@ -1476,6 +1480,7 @@ final class NotchViewModel: ObservableObject {
         return NotchLayout.sessionsFitting(cardBudget: cardBudget(cellCount: cellCount),
                                            windowCount: NotchLayout.maxWindowCount,
                                            hasTokenUsage: hasTokenUsage,
+                                           hasLifetimeWater: hasLifetimeWater,
                                            hasPlan: hasPlan,
                                            hasResetCredits: hasResetCredits)
     }
@@ -1503,6 +1508,7 @@ final class NotchViewModel: ObservableObject {
                 statusMessage: snapshot.statusMessage,
                 blockMessage: snapshot.block?.summary(now: now),
                 hasTokenUsage: snapshot.tokenUsage != nil,
+                hasLifetimeWater: snapshot.showsLifetimeWater,
                 hasPlan: snapshot.plan != nil,
                 hasResetCredits: snapshot.hasAvailableResetCredits,
                 localModelName: snapshot.localModel?.name,
@@ -1517,7 +1523,7 @@ final class NotchViewModel: ObservableObject {
     func maxCardHeight(cellCount: Int) -> CGFloat {
         let cap = sessionCap(cellCount: cellCount)
         return snapshots.isEmpty
-            ? NotchLayout.maxCardHeight(sessionCap: cap, hasTokenUsage: hasTokenUsage, hasPlan: hasPlan,
+            ? NotchLayout.maxCardHeight(sessionCap: cap, hasTokenUsage: hasTokenUsage, hasLifetimeWater: hasLifetimeWater, hasPlan: hasPlan,
                                         hasResetCredits: hasResetCredits)
             : contentCardHeight(sessionCap: cap)
     }

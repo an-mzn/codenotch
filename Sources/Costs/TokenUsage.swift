@@ -1,7 +1,57 @@
 import Foundation
 import SQLite3
 
+/// OpenAI's December 9, 2026 study reports mean direct water consumption of
+/// 0.97 mL per ChatGPT/Codex user query (Table 1). Root-turn identifiers are a
+/// local proxy for user interactions, not individual model calls.
+/// https://cdn.openai.com/pdf/inference-energy-and-water-use.pdf#page=11
+struct WaterQueryCalibration: Equatable, Sendable {
+    static let meanOnsiteMillilitresPerQuery = 0.97
+
+    let tokens: Int
+    let rootTurns: Int
+
+    func lifetimeLitres(for lifetimeTokens: Int?) -> Double? {
+        // Enough local interactions are needed before extrapolating the
+        // observed tokens-per-query ratio to server-reported lifetime tokens.
+        guard let lifetimeTokens, lifetimeTokens >= 0, tokens > 0, rootTurns >= 10 else { return nil }
+        let estimatedQueries = Double(lifetimeTokens) * Double(rootTurns) / Double(tokens)
+        let litres = estimatedQueries * Self.meanOnsiteMillilitresPerQuery / 1000
+        return litres.isFinite ? litres : nil
+    }
+
+    static func format(_ litres: Double?, locale: Locale = L10n.locale) -> String {
+        guard let litres, litres.isFinite, litres >= 0 else { return "—" }
+        let millilitres = litres < 1
+        let value = millilitres ? litres * 1000 : litres
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = value < 10 ? 1 : 0
+        let text = formatter.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
+        return "≈ \(text) \(millilitres ? "mL" : "L")"
+    }
+}
+
 extension CostStore {
+    /// Derive a sample from all locally indexed usage with known user-root
+    /// metadata. Internal inference requests sharing a root count once.
+    func waterQueryCalibration() -> WaterQueryCalibration? {
+        queue.sync {
+            let sql = """
+            SELECT SUM(input + output + cache_read + cache_write), COUNT(DISTINCT root_turn_id)
+            FROM usage_event WHERE root_turn_id IS NOT NULL AND root_turn_id <> ''
+            """
+            guard let statement = prepare(sql) else { return nil }
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            let tokens = Int(sqlite3_column_int64(statement, 0))
+            let roots = Int(sqlite3_column_int64(statement, 1))
+            guard tokens > 0, roots > 0 else { return nil }
+            return WaterQueryCalibration(tokens: tokens, rootTurns: roots)
+        }
+    }
+
     /// The per-day token chart and summary for a Claude login, from the
     /// indexed turns: the same shape the Codex server publishes, so the card
     /// draws both alike. Nil until anything has been indexed.
