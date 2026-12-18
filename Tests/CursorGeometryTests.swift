@@ -578,20 +578,18 @@ final class CursorGeometryTests: XCTestCase {
         XCTAssertFalse(controller.model.quickSettingsOpen)
 
         let preferences = try XCTUnwrap(controller.model.quickSettingsPreferences)
-        let previousVisibility = preferences.notchVisibility
-        var draft = QuickSettingsCard.Draft(preferences)
-        draft.visibility = previousVisibility == .alwaysShow ? .edgeHover : .alwaysShow
-        draft.reading = .left
-        draft.size = .small
-        draft.customSize = false
-        draft.compactHover = true
-        XCTAssertEqual(preferences.notchVisibility, previousVisibility)
-        draft.apply(to: preferences)
-        XCTAssertEqual(preferences.notchVisibility, draft.visibility)
+        QuickSettingsCard.Reading.left.select(in: preferences)
+        QuickSettingsCard.selectSize(.small, in: preferences)
         XCTAssertTrue(preferences.showsNotchReadings)
         XCTAssertTrue(preferences.showsRemainingInNotch)
         XCTAssertEqual(preferences.notchSize, .small)
-        XCTAssertTrue(preferences.compactAIHover)
+        QuickSettingsCard.Reading.hidden.select(in: preferences)
+        XCTAssertFalse(preferences.showsNotchReadings)
+        XCTAssertEqual(QuickSettingsCard.Reading.selected(in: preferences), .hidden)
+        QuickSettingsCard.Reading.used.select(in: preferences)
+        XCTAssertTrue(preferences.showsNotchReadings)
+        XCTAssertFalse(preferences.showsRemainingInNotch)
+
     }
 
     func testQuickSettingsClearsTextBeforeRetractingAndRevealingRings() async throws {
@@ -608,17 +606,23 @@ final class CursorGeometryTests: XCTestCase {
         controller.model.surfaceStyle = .solid
         controller.apply(.edgeHover)
         controller.toggleQuickSettings()
-        var draft = QuickSettingsCard.Draft(preferences)
-        let previousSize = preferences.notchSize
-        draft.size = previousSize == .small ? .large : .small
-        draft.customSize = false
-        controller.saveQuickSettings(draft)
+        let newSize: NotchSize = preferences.notchSize == .small ? .large : .small
+        QuickSettingsCard.selectSize(newSize, in: preferences)
+        XCTAssertEqual(preferences.notchSize, newSize)
+        XCTAssertTrue(controller.model.quickSettingsOpen)
+        controller.apply(.onHover)
+        XCTAssertTrue(controller.model.quickSettingsOpen)
+        XCTAssertTrue(controller.model.isExpanded)
+        controller.apply(.edgeHover)
+        XCTAssertTrue(controller.model.quickSettingsOpen)
+        XCTAssertTrue(controller.model.isExpanded)
+        controller.closeQuickSettings()
 
         XCTAssertEqual(controller.model.quickSettingsPhase, .clearingText)
         XCTAssertTrue(controller.model.quickSettingsPhase.isExpanded)
         XCTAssertTrue(controller.model.quickSettingsPhase.showsSurface)
         XCTAssertFalse(controller.model.quickSettingsOpen)
-        XCTAssertEqual(preferences.notchSize, previousSize)
+        XCTAssertEqual(preferences.notchSize, newSize)
         controller.cursorMoved(at: CGPoint(x: -100, y: -100))
         XCTAssertFalse(controller.foldScheduledForTesting)
 
@@ -640,13 +644,13 @@ final class CursorGeometryTests: XCTestCase {
         XCTAssertEqual(controller.model.quickSettingsPhase, .retracting)
         XCTAssertFalse(controller.model.quickSettingsPhase.isExpanded)
         XCTAssertTrue(controller.model.quickSettingsPhase.showsSurface)
-        XCTAssertEqual(preferences.notchSize, previousSize)
+        XCTAssertEqual(preferences.notchSize, newSize)
         try await Task.sleep(for: .milliseconds(220))
         XCTAssertTrue(controller.model.quickSettingsActive)
         try await Task.sleep(for: .milliseconds(220))
         XCTAssertEqual(controller.model.quickSettingsPhase, .closed)
         XCTAssertFalse(controller.model.quickSettingsPhase.showsSurface)
-        XCTAssertEqual(preferences.notchSize, draft.size)
+        XCTAssertEqual(preferences.notchSize, newSize)
 
         // A quick second gear press during closing should cancel that close.
         controller.toggleQuickSettings()

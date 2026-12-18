@@ -202,7 +202,6 @@ final class NotchViewModel: ObservableObject {
     @Published var quickSettingsPhase: QuickSettingsPhase = .closed
     var quickSettingsOpen: Bool { quickSettingsPhase == .open }
     var quickSettingsActive: Bool { quickSettingsPhase.isActive }
-    var onSaveQuickSettings: ((QuickSettingsCard.Draft) -> Void)?
     var onCloseQuickSettings: (() -> Void)?
     var onAdvancedSettings: (() -> Void)?
     /// An update offered in the notch, and how far along taking it is — see

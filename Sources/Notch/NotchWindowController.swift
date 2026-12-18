@@ -54,7 +54,6 @@ final class NotchWindowController {
     private var mouseMonitors: [Any] = []
     private var clearHoverWork: DispatchWorkItem?
     private var quickSettingsCloseWork: DispatchWorkItem?
-    private var quickSettingsCompletion: (() -> Void)?
     /// Interactive macOS screen selection runs in this system UI process.
     /// No screen recording or global keyboard monitoring permission is needed.
     var screenshotIsActive: () -> Bool = {
@@ -460,7 +459,6 @@ final class NotchWindowController {
         setPointing(false)
         quickSettingsCloseWork?.cancel()
         quickSettingsCloseWork = nil
-        quickSettingsCompletion = nil
         peekUntil = nil
         peekWork?.cancel()
         foldWork?.cancel()
@@ -1726,7 +1724,7 @@ final class NotchWindowController {
         if retractsCompactCard {
             clearHoverWork?.cancel()
             clearHoverWork = nil
-            withAnimation(NotchMotion.unfold) { model.hoveredIndex = nil }
+            withAnimation(NotchMotion.compactRetract) { model.hoveredIndex = nil }
         }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -1772,7 +1770,7 @@ final class NotchWindowController {
         let grace = visibility == .edgeHover
             ? (model.showsHandles ? NotchRootView.edgeHoverArcReturn : 0)
             : foldGrace
-        let retractTime: TimeInterval = retractsCompactCard ? 0.29 : 0
+        let retractTime = retractsCompactCard ? NotchMotion.compactRetractionDuration + 0.01 : 0
         DispatchQueue.main.asyncAfter(deadline: .now() + max(grace + turnBack, retractTime), execute: work)
     }
 
@@ -1825,10 +1823,6 @@ final class NotchWindowController {
         }
         quickSettingsCloseWork?.cancel()
         quickSettingsCloseWork = nil
-        // Finishing a pending save before reopening keeps the new draft current.
-        let completion = quickSettingsCompletion
-        quickSettingsCompletion = nil
-        completion?()
         foldWork?.cancel()
         foldWork = nil
         clearHoverWork?.cancel()
@@ -1847,14 +1841,8 @@ final class NotchWindowController {
         onOpenSettings?()
     }
 
-    func saveQuickSettings(_ draft: QuickSettingsCard.Draft) {
-        guard let preferences = model.quickSettingsPreferences else { return }
-        closeQuickSettings(completion: { draft.apply(to: preferences) })
-    }
-
-    func closeQuickSettings(completion: (() -> Void)? = nil) {
+    func closeQuickSettings() {
         guard model.quickSettingsOpen else { return }
-        quickSettingsCompletion = completion
         // Clear the controls against an opaque, stationary silhouette before
         // changing its geometry. The black surface is held through retraction.
         withAnimation(NotchMotion.quickSettingsTextHide) {
@@ -1871,9 +1859,6 @@ final class NotchWindowController {
                 }
                 controller.scheduleQuickSettingsClose(after: NotchMotion.quickSettingsRingReveal) { controller in
                     controller.model.quickSettingsPhase = .closed
-                    let completion = controller.quickSettingsCompletion
-                    controller.quickSettingsCompletion = nil
-                    completion?()
                     controller.cursorMoved()
                 }
             }
@@ -2163,7 +2148,13 @@ final class NotchWindowController {
     private var edgeChange = 0
 
     func apply(_ visibility: NotchVisibility) {
-        if model.quickSettingsOpen { closeQuickSettings() }
+        // Quick controls immediately persist visibility while the editor is
+        // open. The chosen visibility resumes its ordinary fold on dismissal.
+        if visibility == .hidden, model.quickSettingsActive {
+            quickSettingsCloseWork?.cancel()
+            quickSettingsCloseWork = nil
+            model.quickSettingsPhase = .closed
+        }
         self.visibility = visibility
         model.concealsWhenFolded = visibility == .edgeHover
         resetBand()
@@ -2194,7 +2185,7 @@ final class NotchWindowController {
             // close it and "on hover" would look exactly like "always show".
             // An active session, with its setting on, is the one exception.
             withAnimation(NotchMotion.unfold) {
-                model.isExpanded = holdsForSession
+                model.isExpanded = model.quickSettingsActive || holdsForSession
                 model.hoveredIndex = nil
             }
         case .hidden:
@@ -2243,8 +2234,8 @@ final class NotchWindowController {
         // Hidden is a standing choice that the notch is not to be on screen.
         // Something finishing is not grounds to overrule it — the chime still
         // sounds, which is the part that works with nothing visible.
-        guard visibility != .hidden, visibility != .edgeHover, let panel else {
-            Log.usage.debug("peek skipped: notch hidden")
+        guard !model.quickSettingsActive, visibility != .hidden, visibility != .edgeHover, let panel else {
+            Log.usage.debug("peek skipped: notch hidden or settings open")
             return
         }
         Log.usage.debug("peek for \(duration, privacy: .public)s, pid \(pid ?? -1, privacy: .public)")
@@ -2266,7 +2257,7 @@ final class NotchWindowController {
                 guard let self, let panel = self.panel else { return }
                 self.peekWork = nil
                 self.peekUntil = nil
-                if self.retainScreenshotHover() { return }
+                if self.model.quickSettingsActive || self.retainScreenshotHover() { return }
                 let stillHoldsOpen = self.model.isPinned || ((self.model.isAlwaysOn || self.holdsForSession) && !(self.foldsForFullScreen && self.isFullScreenActive()))
                 guard !stillHoldsOpen else { return }
                 // Left open if the peek did its job and the pointer is already

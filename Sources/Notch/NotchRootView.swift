@@ -556,7 +556,6 @@ struct NotchRootView: View {
             if model.quickSettingsOpen {
                 QuickSettingsCard(preferences: preferences, snapshots: model.snapshots,
                                   onClose: { model.onCloseQuickSettings?() },
-                                  onSave: { draft in model.onSaveQuickSettings?(draft) },
                                   onAdvanced: { model.onAdvancedSettings?() })
                     .frame(width: card.width, height: card.height)
                     .position(x: card.midX, y: card.midY)
@@ -608,6 +607,7 @@ struct NotchRootView: View {
     }
 
     private var compactHoverMotion: Animation {
+        guard model.hoveredIndex != nil else { return NotchMotion.compactRetract }
         if let current = model.hoveredIndex, let previous = model.hoverTransitionOriginIndex,
            previous != current {
             return NotchMotion.compactTravel
@@ -638,7 +638,8 @@ struct NotchRootView: View {
         .clipShape(silhouette)
         .animation(motion(compactHoverMotion), value: model.hoveredIndex)
         .animation(motion(NotchMotion.compactTravel), value: compactReadingRevision)
-        .animation(motion(NotchMotion.unfold), value: model.compactDetailProviderID)
+        .animation(motion(model.compactDetailProviderID == nil ? NotchMotion.unfold : NotchMotion.compactRetract),
+                   value: model.compactDetailProviderID)
         .allowsHitTesting(false)
     }
 

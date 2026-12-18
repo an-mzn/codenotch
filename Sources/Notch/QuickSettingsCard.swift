@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A small, staged editor for the preferences that are useful at the edge.
+/// Immediate access to the preferences that are useful at the edge.
 /// The full settings window remains the route to every advanced control.
 struct QuickSettingsCard: View {
     static let size = CGSize(width: 310, height: 350)
@@ -8,11 +8,9 @@ struct QuickSettingsCard: View {
     @ObservedObject var preferences: Preferences
     let snapshots: [ProviderSnapshot]
     let onClose: () -> Void
-    let onSave: ((Draft) -> Void)?
     let onAdvanced: () -> Void
     @State private var tab: Tab = .sidebar
     @State private var hoveredTab: Tab?
-    @State private var draft: Draft
     @State private var costsRevision = 0
     @ObservedObject private var prices = PriceTable.shared
 
@@ -25,53 +23,34 @@ struct QuickSettingsCard: View {
         case used = "Used %"
         case left = "Left %"
         case hidden = "Hidden"
+
+        @MainActor static func selected(in preferences: Preferences) -> Self {
+            guard preferences.showsNotchReadings else { return .hidden }
+            return preferences.showsRemainingInNotch ? .left : .used
+        }
+
+        @MainActor func select(in preferences: Preferences) {
+            if self != .hidden, preferences.showsRemainingInNotch != (self == .left) {
+                preferences.showsRemainingInNotch = self == .left
+            }
+            if preferences.showsNotchReadings != (self != .hidden) {
+                preferences.showsNotchReadings = self != .hidden
+            }
+        }
     }
 
-    @MainActor
-    struct Draft {
-        var visibility: NotchVisibility
-        var reading: Reading
-        var size: NotchSize
-        var customSize: Bool
-        var compactHover: Bool
-        var launchAtLogin: Bool
-
-        init(_ preferences: Preferences) {
-            visibility = preferences.notchVisibility
-            reading = preferences.showsNotchReadings
-                ? (preferences.showsRemainingInNotch ? .left : .used) : .hidden
-            size = preferences.notchSize
-            customSize = preferences.usesCustomNotchScale
-            compactHover = preferences.compactAIHover
-            launchAtLogin = preferences.launchAtLogin
-        }
-
-        func apply(to preferences: Preferences) {
-            if preferences.notchVisibility != visibility { preferences.notchVisibility = visibility }
-            if preferences.showsNotchReadings != (reading != .hidden) {
-                preferences.showsNotchReadings = reading != .hidden
-            }
-            if reading != .hidden, preferences.showsRemainingInNotch != (reading == .left) {
-                preferences.showsRemainingInNotch = reading == .left
-            }
-            if !customSize {
-                if preferences.notchSize != size { preferences.notchSize = size }
-                if preferences.usesCustomNotchScale { preferences.usesCustomNotchScale = false }
-            }
-            if preferences.compactAIHover != compactHover { preferences.compactAIHover = compactHover }
-            if preferences.launchAtLogin != launchAtLogin { preferences.launchAtLogin = launchAtLogin }
-        }
+    static func selectSize(_ size: NotchSize, in preferences: Preferences) {
+        if preferences.notchSize != size { preferences.notchSize = size }
+        if preferences.usesCustomNotchScale { preferences.usesCustomNotchScale = false }
     }
 
     init(preferences: Preferences, snapshots: [ProviderSnapshot],
-         onClose: @escaping () -> Void, onSave: ((Draft) -> Void)? = nil,
-         onAdvanced: @escaping () -> Void, initialTab: Tab = .sidebar) {
+         onClose: @escaping () -> Void, onAdvanced: @escaping () -> Void,
+         initialTab: Tab = .sidebar) {
         self.preferences = preferences
         self.snapshots = snapshots
         self.onClose = onClose
-        self.onSave = onSave
         self.onAdvanced = onAdvanced
-        _draft = State(initialValue: Draft(preferences))
         _tab = State(initialValue: initialTab)
     }
 
@@ -120,35 +99,17 @@ struct QuickSettingsCard: View {
             }
             Spacer(minLength: 0)
 
-            HStack {
-                QuickSettingsHover { hovering in
-                    Button(action: onAdvanced) {
-                        HStack(spacing: 5) {
-                            Text(L10n.t("Advanced"))
-                            Image(systemName: "arrow.up.right").font(.system(size: 9))
-                        }
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(hovering ? 1 : 0.75))
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer()
-            }
             QuickSettingsHover { hovering in
-                Button {
-                    if let onSave {
-                        onSave(draft)
-                    } else {
-                        onClose()
-                        draft.apply(to: preferences)
+                Button(action: onAdvanced) {
+                    HStack(spacing: 5) {
+                        Text(L10n.t("Advanced"))
+                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .medium))
                     }
-                } label: {
-                    Text(L10n.t("Save changes"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.black)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background(.white.opacity(hovering ? 0.86 : 1), in: Capsule())
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 32)
+                    .background(.white.opacity(hovering ? 0.86 : 1), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -163,21 +124,21 @@ struct QuickSettingsCard: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 9) {
-            segment(L10n.t("Show on the rings"), options: Reading.allCases, selected: draft.reading,
-                    title: { L10n.t("\($0.rawValue)") }, choose: { draft.reading = $0 })
+            segment(L10n.t("Show on the rings"), options: Reading.allCases, selected: Reading.selected(in: preferences),
+                    title: { L10n.t("\($0.rawValue)") }, choose: { $0.select(in: preferences) })
             segment(L10n.t("Visibility"), options: [NotchVisibility.alwaysShow, .onHover, .edgeHover],
-                    selected: draft.visibility, title: {
+                    selected: preferences.notchVisibility, title: {
                         switch $0 {
                         case .alwaysShow: return L10n.t("Always")
                         case .onHover: return L10n.t("Hover")
                         default: return L10n.t("Edge")
                         }
-                    }, choose: { draft.visibility = $0 })
+                    }, choose: { if preferences.notchVisibility != $0 { preferences.notchVisibility = $0 } })
             segment(L10n.t("Notch size"), options: NotchSize.allCases,
-                    selected: draft.customSize ? nil : draft.size, title: { $0.title },
-                    choose: { draft.size = $0; draft.customSize = false })
-            toggle(L10n.t("Compact hover"), value: $draft.compactHover)
-            toggle(L10n.t("Launch at login"), value: $draft.launchAtLogin)
+                    selected: preferences.usesCustomNotchScale ? nil : preferences.notchSize, title: { $0.title },
+                    choose: { Self.selectSize($0, in: preferences) })
+            toggle(L10n.t("Compact hover"), value: $preferences.compactAIHover)
+            toggle(L10n.t("Launch at login"), value: $preferences.launchAtLogin)
         }
     }
 
