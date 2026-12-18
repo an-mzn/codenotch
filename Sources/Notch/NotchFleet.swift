@@ -67,6 +67,7 @@ final class NotchFleet {
     /// ring on one display and not another would read as a bug.
     private var weeklyRing: WeeklyRing = .off
     private var weeklyRingDashed: Bool = false
+    private var compactAIHover = false
     private var showsNotchReadings: Bool = true
     private var weeklyReading: Bool = false
     private var showsRemainingInNotch: Bool = false
@@ -94,6 +95,7 @@ final class NotchFleet {
     var onLook: (() -> Void)?
     var onRefreshProvider: ((String) async -> Void)?
     var onOpenSettings: (() -> Void)?
+    var quickSettingsPreferences: Preferences?
     /// The notch's answer to an update it offered.
     var onUpdateChoice: ((UpdateChoice) -> Void)?
     private var updatePrompt: UpdatePrompt?
@@ -229,6 +231,14 @@ final class NotchFleet {
         self.autoHideMode = autoHideMode
         for controller in controllers.values {
             controller.apply(autoHideMode: autoHideMode)
+        }
+    }
+
+    func apply(compactAIHover: Bool) {
+        self.compactAIHover = compactAIHover
+        for controller in controllers.values {
+            controller.model.compactAIHover = compactAIHover
+            controller.cursorMoved()
         }
     }
 
@@ -586,6 +596,7 @@ final class NotchFleet {
         controller.model.typographyScale = typographyScale
         controller.model.weeklyRing = weeklyRing
         controller.model.weeklyRingDashed = weeklyRingDashed
+        controller.model.compactAIHover = compactAIHover
         controller.model.showsNotchReadings = showsNotchReadings
         controller.model.weeklyReading = weeklyReading
         controller.model.showsRemainingInNotch = showsRemainingInNotch
@@ -598,7 +609,10 @@ final class NotchFleet {
         controller.onLook = { [weak self] in self?.onLook?() }
         controller.onRefreshProvider = onRefreshProvider
         controller.onOpenSettings = onOpenSettings
-        controller.model.onOpenSettings = onOpenSettings
+        controller.model.quickSettingsPreferences = quickSettingsPreferences
+        controller.model.onOpenSettings = { [weak controller] in controller?.toggleQuickSettings() }
+        controller.model.onCloseQuickSettings = { [weak controller] in controller?.closeQuickSettings() }
+        controller.model.onAdvancedSettings = { [weak controller] in controller?.openAdvancedSettings() }
         controller.model.onFocusSession = onFocusSession
         controller.model.onUpdateChoice = { [weak self] in self?.onUpdateChoice?($0) }
         controller.apply(updatePrompt: updatePrompt)

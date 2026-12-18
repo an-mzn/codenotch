@@ -12,6 +12,7 @@ final class NotchPanel: NSPanel {
     /// A left click on the visible chrome. Handled here for the same reason the
     /// menu is: the hit test lands on a SwiftUI subview that may consume it.
     var onClick: ((CGPoint) -> Void)?
+    var isCompactRingClick: ((CGPoint) -> Bool)?
     /// A double click on the chrome: open what the ring stands for.
     var onDoubleClick: ((CGPoint) -> Void)?
     /// ⌥-drag on the chrome, reported as the raw pointer delta since the last
@@ -24,6 +25,23 @@ final class NotchPanel: NSPanel {
     var onDragEnd: (() -> Void)?
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           !event.modifierFlags.contains(.option),
+           startsDrag?(event.locationInWindow) == true,
+           contentView?.hitTest(event.locationInWindow) != nil,
+           onDrag != nil {
+            trackSettingsPress(event)
+            return
+        }
+
+        // Route ring toggles before SwiftUI consumes the mouse-down.
+        // Both presses of a fast double-click toggle the same detailed card.
+        if event.type == .leftMouseDown, !event.modifierFlags.contains(.option),
+           isCompactRingClick?(event.locationInWindow) == true {
+            onClick?(event.locationInWindow)
+            return
+        }
+
         guard event.type == .rightMouseDown,
               let menu = contextMenuProvider?(),
               let view = contentView,
@@ -35,8 +53,7 @@ final class NotchPanel: NSPanel {
     }
 
     /// Whether a press at this point, in the window's own coordinates, is on
-    /// something that carries the notch without ⌥ — the grip beside the
-    /// settings button.
+    /// the settings button, where a drag can move the notch without ⌥.
     var startsDrag: ((CGPoint) -> Bool)?
 
     override func mouseDown(with event: NSEvent) {
@@ -44,7 +61,6 @@ final class NotchPanel: NSPanel {
             return super.mouseDown(with: event)
         }
         let carries = event.modifierFlags.contains(.option)
-            || startsDrag?(event.locationInWindow) == true
         guard carries, onDrag != nil else {
             if event.clickCount == 2, let onDoubleClick {
                 onDoubleClick(event.locationInWindow)
@@ -55,6 +71,25 @@ final class NotchPanel: NSPanel {
         }
         onDragStart?()
         trackOptionDrag()
+    }
+
+    private func trackSettingsPress(_ press: NSEvent) {
+        var dx: CGFloat = 0
+        var dy: CGFloat = 0
+        while let event = nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if event.type == .leftMouseUp {
+                onClick?(press.locationInWindow)
+                return
+            }
+            dx += event.deltaX
+            dy += event.deltaY
+            if hypot(dx, dy) >= 3 {
+                onDragStart?()
+                onDrag?(dx, dy)
+                trackOptionDrag()
+                return
+            }
+        }
     }
 
     /// Blocks on this window's own event stream until the button lifts, the

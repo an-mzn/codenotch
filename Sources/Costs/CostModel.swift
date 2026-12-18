@@ -2,6 +2,33 @@ import Foundation
 import SwiftUI
 import Combine
 
+/// The precise active allowance interval used by the compact card. A stale
+/// reset date or a missing period length must not silently become "today".
+struct CompactSpendPeriod: Hashable {
+    let windowID: String
+    let startsAt: Int
+    let resetsAt: Int
+
+    init?(window: LimitWindow?, now: Date = Date()) {
+        guard let window, let reset = window.resetsAt, reset > now else { return nil }
+        let duration = window.duration ?? {
+            switch window.id {
+            case "session": return CostWindow.session.duration
+            case "weekly_all", "weekly", "secondary": return CostWindow.weekly.duration
+            default: return nil
+            }
+        }()
+        guard let duration, duration > 0, reset.addingTimeInterval(-duration) <= now else { return nil }
+        self.windowID = window.id
+        startsAt = Int(reset.addingTimeInterval(-duration).timeIntervalSince1970.rounded(.up))
+        resetsAt = Int(reset.timeIntervalSince1970.rounded(.up))
+    }
+
+    func end(at now: Date = Date()) -> Int {
+        min(resetsAt - 1, Int(now.timeIntervalSince1970))
+    }
+}
+
 /// Drives the "what used it" section of the Claude card.
 ///
 /// The limit itself only tells you how much is gone. This pairs each observed
@@ -19,6 +46,9 @@ final class CostModel: ObservableObject {
         case ready
     }
 
+    @Published private(set) var compactSpendUSD: Double?
+    @Published private(set) var compactSpendPeriod: CompactSpendPeriod?
+    private var compactSpendGeneration = 0
     @Published private(set) var rows: [ProjectCost] = []
     /// What span `rows` covers, named the way the card's tab does. Set with
     /// `rows`, because `range` can change while a reload is still running.
@@ -96,6 +126,11 @@ final class CostModel: ObservableObject {
     /// credit cap of a Business seat.
     func observe(_ snapshots: [ProviderSnapshot]) {
         guard let store, let snap = snapshots.first(where: { $0.id == account.id }) else { return }
+        if let current = compactSpendPeriod {
+            requestCompactSpend(for: snap.windows.first(where: { $0.id == current.windowID }))
+        } else if UserDefaults.standard.bool(forKey: "compactAIHover") {
+            requestCompactSpend(for: snap.headline)
+        }
         let samples: [(window: CostWindow, pct: Double, resetsAt: Date?)] = snap.windows.compactMap { w in
             guard let f = w.usedFraction else { return nil }
             let window: CostWindow
@@ -129,6 +164,7 @@ final class CostModel: ObservableObject {
 
     func reload() {
         guard let store else { return }
+        refreshCompactSpend()
         let range = (quotaBacked || self.range.window == nil) ? self.range : .month
         let pricer = PriceTable.shared.pricer
         let account = self.account
@@ -198,6 +234,33 @@ final class CostModel: ObservableObject {
         }
     }
 
+    func requestCompactSpend(for window: LimitWindow?) {
+        let period = CompactSpendPeriod(window: window)
+        guard compactSpendPeriod != period else { return }
+        compactSpendPeriod = period
+        compactSpendUSD = nil
+        refreshCompactSpend()
+    }
+
+    private func refreshCompactSpend() {
+        compactSpendGeneration += 1
+        let generation = compactSpendGeneration
+        guard UserDefaults.standard.bool(forKey: "compactAIHover"),
+              let store, let period = compactSpendPeriod,
+              period.resetsAt > Int(Date().timeIntervalSince1970) else { return }
+        // Prices are already denominated in USD. Do not use the Mac's local
+        // exchange rate for this particular reading.
+        let pricer = Pricer(prices: PriceTable.shared.prices, rate: 1)
+        let through = period.end()
+        Task.detached(priority: .utility) {
+            let spent = store.compactSpend(from: period.startsAt, to: through, pricer: pricer)
+            await MainActor.run {
+                guard self.compactSpendGeneration == generation, self.compactSpendPeriod == period else { return }
+                self.compactSpendUSD = spent
+            }
+        }
+    }
+
     var store_: CostStore? { store }
 
     /// Diagnostics line for the settings menu.
@@ -229,6 +292,7 @@ enum CostModels {
         let m = CostModel(account: a)
         byAccount[accountID] = m
         subs[accountID] = [
+            m.$compactSpendUSD.dropFirst().sink { _ in anyChange.send() },
             m.$rows.dropFirst().sink { _ in anyChange.send() },
             m.$isExpanded.dropFirst().sink { _ in anyChange.send() },
         ]

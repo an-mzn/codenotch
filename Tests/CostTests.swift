@@ -46,6 +46,36 @@ final class CostTests: XCTestCase {
         XCTAssertEqual(api.cost(at: 10, weight: 1, model: "claude-opus-5", input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0) ?? 0, 150, accuracy: 0.01)
     }
 
+    func testCompactSpendUsesTheReportedResetWindowInDollars() throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let reset = now.addingTimeInterval(3 * 86400)
+        let weekly = LimitWindow(id: "weekly", label: "Weekly", usedFraction: 0.5,
+                                 resetsAt: reset, duration: 7 * 86400)
+        let monthly = LimitWindow(id: "primary", label: "Monthly", usedFraction: 0.5,
+                                  resetsAt: reset, duration: 30 * 86400)
+        let week = try XCTUnwrap(CompactSpendPeriod(window: weekly, now: now))
+        let month = try XCTUnwrap(CompactSpendPeriod(window: monthly, now: now))
+        XCTAssertEqual(week.startsAt, Int(reset.timeIntervalSince1970) - 7 * 86400)
+        XCTAssertEqual(month.startsAt, Int(reset.timeIntervalSince1970) - 30 * 86400)
+        XCTAssertNil(CompactSpendPeriod(window: weekly, now: reset))
+        XCTAssertNil(CompactSpendPeriod(window: LimitWindow(id: "unknown", label: "Unknown", usedFraction: 0.5, resetsAt: reset), now: now))
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try XCTUnwrap(CostStore(url: folder.appendingPathComponent("spend.sqlite")))
+        let start = week.startsAt
+        let events = [start - 1, start, start + 100, Int(now.timeIntervalSince1970) + 1].enumerated().map { index, ts in
+            UsageEvent(ts: ts, sessionId: "s", dedupeKey: "r:\(index)", project: "/p", cwd: "/p",
+                       branch: nil, model: "test-model", input: 1_000_000, output: 0,
+                       cacheRead: 0, cacheWrite: 0, ccVersion: nil)
+        }
+        store.commit(events: events, path: "/p/session.jsonl", inode: 1, size: 1, offset: 1, mtime: 0)
+        let usd = Pricer(prices: [ModelPrice(model: "test-model", input: 2, output: 0,
+                                             cacheRead: 0, cacheWrite: 0)], rate: 1)
+        XCTAssertEqual(try XCTUnwrap(store.compactSpend(from: week.startsAt, to: week.end(at: now), pricer: usd)), 4, accuracy: 0.001)
+        XCTAssertEqual(MoneyFormat.usd(4.25), "$4.25")
+    }
+
     /// The card's range follows the account's allowance, never "all time".
     @MainActor func testCostRangeNeverStartsOnAllTime() {
         UserDefaults.standard.set("allTime", forKey: "costRange")

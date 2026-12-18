@@ -8,10 +8,15 @@ struct NotchRootView: View {
     @Environment(\.codenotchHeadlessGlass) private var headlessGlass
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var lastCompactRing = 0
+    @State private var compactReadingRevision = 0
+    @ObservedObject private var compactPrices = PriceTable.shared
+
     var body: some View {
         // Measured rather than assumed: the panel's real size is whatever
         // AppKit settled on, and the notch has to sit flush against *that*
         // edge, not against the size we asked for.
+        let _ = compactReadingRevision
         GeometryReader { proxy in
             let place = NotchPlacement(edge: model.edge, panelSize: proxy.size)
 
@@ -33,6 +38,9 @@ struct NotchRootView: View {
                     mergedNotch(place, span: span)
                 }
                 ForEach(model.wings) { wing in
+                    if usesNativeHoverContour(wing) {
+                        hoverSilhouette(place, wing: wing)
+                    }
                     notch(place, wing: wing)
                         // The side carrying the percentage across the Mac's
                         // notch is as long as the number: "9%" to "10%" eases
@@ -40,32 +48,17 @@ struct NotchRootView: View {
                         .animation(motion(NotchMotion.reading), value: model.readingAcrossTextWidth)
                 }
 
+                if let preferences = model.quickSettingsPreferences {
+                    quickSettingsMorph(place, preferences: preferences)
+                }
+
                 // A floating slab has no flare for the handles to hang off —
                 // see `NotchViewModel.showsHandles`.
                 if model.showsHandles {
-                    // The grip that moves the notch, beside the settings button:
-                    // out with it, and held out while the pointer is on it. Under
-                    // the button, which it comes out of and goes back into.
-                    MoveGrip(separation: gripOut ? 1 : 0,
-                             hover: model.isHoveringMove ? 1 : 0,
-                             edge: model.edge,
-                             reach: model.gripReach,
-                             direction: gripDirection)
-                        .animation(motion(gripOut ? Self.gripDivide : Self.gripReturn), value: gripOut)
-                        // Swelling to meet the pointer, quick and springy.
-                        .animation(motion(Self.gripHover), value: model.isHoveringMove)
-                        .scaleEffect(model.sizeScale)
-                        .position(orbCentre(place))
-                        // Carried, the handle's end is `CarriedHandle`, from the
-                        // moment it is taken hold of.
-                        .opacity(model.carry == nil ? 1 : 0)
-
                     // Outside the notch and outside its clip: the orb hangs past
                     // the end of the shape, tucked into the corner the far flare
                     // makes.
-                    // Held open while the pointer is on its grip, so the pair
-                    // stay together.
-                    SettingsOrb(isHovered: model.isHoveringSettings || model.isHoveringMove,
+                    SettingsOrb(isHovered: model.isHoveringSettings || model.quickSettingsOpen,
                                         edge: model.edge,
                                         convex: model.orbHugsCorner,
                                         arcRadius: model.orbArcRadiusInOrbSpace,
@@ -112,7 +105,7 @@ struct NotchRootView: View {
                             // screen once the notch has folded — it is never what
                             // the eye sees the arc leave by.
                             .opacity(model.isExpanded ? 1 : 0)
-                            .animation(motion(orbMotion), value: model.isExpanded)
+                            .animation(model.isConcealed ? nil : motion(orbMotion), value: model.isExpanded)
                             // Carried, it gives way to `CarriedHandle`, at once:
                             // that draws the button as it was, and takes it on.
                             .opacity(model.carry == nil ? 1 : 0)
@@ -126,7 +119,7 @@ struct NotchRootView: View {
                                   trim: SettingsOrb.restingTrim(for: model.edge, convex: false,
                                                                 reversed: model.carriedOnTheLeft),
                                   arcRadius: model.orbArcRadiusInOrbSpace,
-                                  gripShift: gripShift)
+                                  gripShift: .zero)
                         .scaleEffect(model.sizeScale * model.orbScale)
                         .position(orbCentre(place))
                 }
@@ -165,39 +158,48 @@ struct NotchRootView: View {
                     )))
                 } else if let snapshot = model.hoveredSnapshot, let index = model.hoveredIndex,
                    model.isExpanded {
-                    TooltipCard(
-                        snapshot: snapshot,
-                        activity: model.activity(for: snapshot),
-                        now: model.now,
-                        direction: model.edge.tooltipDirection,
-                        sessionCap: model.sessionCap,
-                        costRows: model.costRows(for: snapshot),
-                        resetTimeFormat: model.resetTimeFormat,
-                        deepSeekPricingEnabled: model.deepSeekPricingEnabled,
-                        deepSeekPricingSchedule: model.deepSeekPricingSchedule,
-                        tailOffset: tooltipTailOffset(index: index, snapshot: snapshot),
-                        onFocusSession: model.onFocusSession
-                    )
-                        // Deliberately *no* `.id` here: the card is one object
-                        // that travels and resizes between cells, which reads
-                        // far better than one card leaving and another arriving.
-                        // What must not interpolate is its contents — see
-                        // `TooltipCard`.
-                        .position(tooltipCentre(place, index: index, snapshot: snapshot))
-                        // Swapping cards is a movement like any other — and it
-                        // is the card's movement alone. This used to sit on the
-                        // whole panel, so every change that happened alongside a
-                        // change of hover rode it too: picking the notch up moves
-                        // the pointer off its ring, and the bar, its strand and
-                        // everything else about the notch went off on the card's
-                        // half-second glide while the drag stepped under them.
-                        // Layers moving on two clocks at once is how a smooth
-                        // shape shows a point for a frame or two.
-                        .animation(motion(NotchMotion.glide), value: model.hoveredIndex)
-                        .transition(.opacity.combined(with: .offset(
-                            x: model.edge.outward.x * Design.px(24),
-                            y: model.edge.outward.y * Design.px(24)
-                        )))
+                    if let rect = CursorGeometry(model: model, placement: place).compactHoverRect(index: index) {
+                        if !usesNativeHoverContour(model.cellWing) {
+                            CompactAIHoverCard(snapshot: snapshot, edge: model.edge, drawsBackground: true)
+                                .position(x: rect.midX, y: rect.midY)
+                                .animation(motion(compactHoverMotion), value: model.hoveredIndex)
+                                .transition(.opacity)
+                        }
+                    } else {
+                        TooltipCard(
+                            snapshot: snapshot,
+                            activity: model.activity(for: snapshot),
+                            now: model.now,
+                            direction: model.edge.tooltipDirection,
+                            sessionCap: model.sessionCap,
+                            costRows: model.costRows(for: snapshot),
+                            resetTimeFormat: model.resetTimeFormat,
+                            deepSeekPricingEnabled: model.deepSeekPricingEnabled,
+                            deepSeekPricingSchedule: model.deepSeekPricingSchedule,
+                            tailOffset: tooltipTailOffset(index: index, snapshot: snapshot),
+                            onFocusSession: model.onFocusSession
+                        )
+                            // Deliberately *no* `.id` here: the card is one object
+                            // that travels and resizes between cells, which reads
+                            // far better than one card leaving and another arriving.
+                            // What must not interpolate is its contents — see
+                            // `TooltipCard`.
+                            .position(tooltipCentre(place, index: index, snapshot: snapshot))
+                            // Swapping cards is a movement like any other — and it
+                            // is the card's movement alone. This used to sit on the
+                            // whole panel, so every change that happened alongside a
+                            // change of hover rode it too: picking the notch up moves
+                            // the pointer off its ring, and the bar, its strand and
+                            // everything else about the notch went off on the card's
+                            // half-second glide while the drag stepped under them.
+                            // Layers moving on two clocks at once is how a smooth
+                            // shape shows a point for a frame or two.
+                            .animation(motion(NotchMotion.glide), value: model.hoveredIndex)
+                            .transition(.opacity.combined(with: .offset(
+                                x: model.edge.outward.x * Design.px(24),
+                                y: model.edge.outward.y * Design.px(24)
+                            )))
+                    }
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -223,6 +225,12 @@ struct NotchRootView: View {
         .environment(\.busyIndicatorStyle, model.busyIndicatorStyle)
         .environment(\.typographyScale, model.typographyScale)
         .onAppear { arcSeparation = arcsOut ? 1 : 0 }
+        .onReceive(CostModels.anyChange.receive(on: RunLoop.main)) {
+            compactReadingRevision += 1
+        }
+        .onChange(of: model.hoveredIndex) { _, index in
+            if let index { lastCompactRing = index }
+        }
         .onChange(of: arcsOut) { _, open in
             // Both ways as motion, from wherever it is: out as the notch opens,
             // back into the black as it folds. Put back on a timer once the
@@ -282,7 +290,9 @@ struct NotchRootView: View {
     /// The arc's timing, whichever way it is going.
     private var arcMotion: Animation {
         guard arcsOut else {
-            return .easeInOut(duration: arcQuick ? Self.arcQuickReturn : Self.arcReturn)
+            let duration = model.concealsWhenFolded ? Self.edgeHoverArcReturn
+                : arcQuick ? Self.arcQuickReturn : Self.arcReturn
+            return .easeInOut(duration: duration)
         }
         return arcStraight ? .easeOut(duration: 0.35) : Self.arcDivide.delay(Self.arcDivides)
     }
@@ -296,6 +306,7 @@ struct NotchRootView: View {
     static let arcReturn: TimeInterval = 0.4
     /// And the quick way, when the notch is folding already.
     static let arcQuickReturn: TimeInterval = 0.26
+    static let edgeHoverArcReturn: TimeInterval = 0.14
 
     /// Taken evenly enough to watch the neck draw out and let go; the pull
     /// past its place and the spring back are in the arc's own path — see
@@ -405,7 +416,7 @@ struct NotchRootView: View {
                 // and below macOS 26 `glassy` is always false, so it is simply left
                 // at full opacity.
                 // Joined, the black is the one merged span underneath instead.
-                shape.fill(Palette.notch).opacity(glassy || dock || model.drawsMergedNotch ? 0 : 1)
+                shape.fill(Palette.notch).opacity(glassy || dock || model.drawsMergedNotch || usesNativeHoverContour(wing) ? 0 : 1)
 
             }
         }   
@@ -422,7 +433,9 @@ struct NotchRootView: View {
             // mirrored and nothing else: the point of it is that the hardware's
             // notch has the app either side of it, not that every number is
             // printed twice.
-            .overlay(alignment: contentAlignment) { if wing.carriesCells { cells } }
+            .overlay(alignment: contentAlignment) {
+                if wing.carriesCells { cells.opacity(model.quickSettingsOpen ? 0 : 1) }
+            }
             .overlay(alignment: wing.onTheLeft ? .topTrailing : .topLeading) {
                 if !wing.carriesCells { readingAcross(wing) }
             }
@@ -514,6 +527,113 @@ struct NotchRootView: View {
             .opacity(shown ? 1 : 0)
             .animation(shown ? nil : motion(NotchMotion.unfold), value: shown)
             .allowsHitTesting(false)
+    }
+
+    private func quickSettingsMorph(_ place: NotchPlacement, preferences: Preferences) -> some View {
+        let wing = model.cellWing
+        let scale = max(model.sizeScale, 0.0001)
+        let geometry = CursorGeometry(model: model, placement: place)
+        let card = geometry.quickSettingsRect
+        let along = place.along(of: CGPoint(x: card.midX, y: card.midY))
+        let length = model.edge.isVertical ? card.height : card.width
+        let depth = model.edge.isVertical ? card.width : card.height
+        let flare = max(18, model.flare * scale)
+        let expandedLead = min(wing.lead, along - length / 2 - flare)
+        let expandedEnd = max(wing.lead + wing.length, along + length / 2 + flare)
+        let body = model.quickSettingsOpen
+            ? place.rect(along: expandedLead, across: -Self.bezelBleed,
+                         length: expandedEnd - expandedLead, depth: depth + 20 + Self.bezelBleed)
+            : place.rect(along: wing.lead, across: -Self.bezelBleed,
+                         length: wing.length, depth: wing.depth * scale)
+        var shape = SideNotchShape(edge: model.edge)
+        shape.cornerRadius = model.drawnCornerRadius
+        shape.bezelHidden = Self.bezelBleed / scale
+        let silhouette = PlacedNotchSilhouette(shape: shape, body: body, scale: scale)
+        return ZStack {
+            if model.quickSettingsOpen {
+                Color.black
+                QuickSettingsCard(preferences: preferences, snapshots: model.snapshots,
+                                  onClose: { model.onCloseQuickSettings?() },
+                                  onAdvanced: { model.onAdvancedSettings?() })
+                    .frame(width: card.width, height: card.height)
+                    .position(x: card.midX, y: card.midY)
+                    .transition(.opacity.animation(NotchMotion.compactTextReveal))
+            }
+        }
+        .frame(width: place.panelSize.width, height: place.panelSize.height)
+        .clipShape(silhouette)
+        .animation(motion(NotchMotion.compactTravel), value: model.quickSettingsOpen)
+        .allowsHitTesting(model.quickSettingsOpen)
+    }
+
+    private func usesNativeHoverContour(_ wing: NotchViewModel.Wing) -> Bool {
+        model.compactAIHover && wing.carriesCells && !model.mergesWithCutout
+            && (!model.drawnSurfaceStyle.isGlass || reduceTransparency)
+    }
+
+    private func nativeHoverSilhouette(_ place: NotchPlacement, wing: NotchViewModel.Wing) -> PlacedNotchSilhouette {
+        let scale = max(model.sizeScale, 0.0001)
+        let body = place.rect(along: wing.lead, across: -Self.bezelBleed,
+                              length: wing.length, depth: wing.depth * scale)
+        let geometry = CursorGeometry(model: model, placement: place)
+        let card = geometry.compactHoverRect(index: model.hoveredIndex ?? lastCompactRing, includingDetailed: true)
+        var shape = model.notchShape(for: wing)
+        if let card {
+            let centre = CGPoint(x: card.midX, y: card.midY)
+            shape.hoverCentre = (place.along(of: centre) - wing.lead) / scale
+            shape.hoverFullSpan = (model.edge.isVertical ? card.height : card.width) / scale
+            shape.hoverTravelTarget = shape.hoverCentre
+            if let originIndex = model.hoverTransitionOriginIndex,
+               let origin = geometry.compactHoverRect(index: originIndex, includingDetailed: true) {
+                shape.hoverTravelOrigin = (place.along(of: CGPoint(x: origin.midX, y: origin.midY)) - wing.lead) / scale
+            } else {
+                shape.hoverTravelOrigin = shape.hoverCentre
+            }
+            if model.isExpanded, let index = model.hoveredIndex,
+               !model.showsDetailedHover(at: index),
+               model.updatePrompt == nil, model.activeResetAlert == nil {
+                let reach = model.edge.isVertical ? card.width : card.height
+                shape.hoverSpan = (model.edge.isVertical ? card.height : card.width) / scale
+                shape.hoverDepth = (reach - 8 + Self.bezelBleed) / scale
+            }
+        }
+
+        return PlacedNotchSilhouette(shape: shape, body: body, scale: scale)
+    }
+
+    private var compactHoverMotion: Animation {
+        if let current = model.hoveredIndex, let previous = model.hoverTransitionOriginIndex,
+           previous != current {
+            return NotchMotion.compactTravel
+        }
+        return NotchMotion.unfold
+    }
+
+    private func hoverSilhouette(_ place: NotchPlacement, wing: NotchViewModel.Wing) -> some View {
+        let silhouette = nativeHoverSilhouette(place, wing: wing)
+        let geometry = CursorGeometry(model: model, placement: place)
+        return ZStack {
+            Palette.notch
+            if model.isExpanded, !model.quickSettingsOpen, model.updatePrompt == nil, model.activeResetAlert == nil,
+               let index = model.hoveredIndex, let snapshot = model.hoveredSnapshot,
+               let rect = geometry.compactHoverRect(index: index) {
+                CompactAIHoverCard(snapshot: snapshot, edge: model.edge, drawsBackground: false)
+                    .position(x: rect.midX, y: rect.midY)
+                    .id(snapshot.id)
+                    .transition(.asymmetric(
+                        insertion: .opacity.animation(motion(NotchMotion.compactTextReveal)),
+                        removal: .opacity.animation(motion(NotchMotion.compactTextHide))
+                    ))
+            }
+        }
+        .frame(width: place.panelSize.width, height: place.panelSize.height)
+        // Clip the black paint and the lettering together, using one animated
+        // path. No intermediate geometry can expose lettering on the desktop.
+        .clipShape(silhouette)
+        .animation(motion(compactHoverMotion), value: model.hoveredIndex)
+        .animation(motion(NotchMotion.compactTravel), value: compactReadingRevision)
+        .animation(motion(NotchMotion.unfold), value: model.compactDetailProviderID)
+        .allowsHitTesting(false)
     }
 
     /// A copy's frame in the notch's design measurements, which the size
@@ -689,35 +809,6 @@ struct NotchRootView: View {
             across: model.orbInset * model.sizeScale
         )
     }
-
-    /// From the settings button to the dots beside it, in the handle's own
-    /// measure.
-    private var gripShift: CGSize {
-        let d = gripDirection, reach = model.gripReach
-        return CGSize(width: d.x * reach, height: d.y * reach)
-    }
-
-    /// Whether the grip is out of the settings button: with it, and while the
-    /// pointer is on the grip.
-    private var gripOut: Bool {
-        // Out through a carry too, out of sight, so it is already out beside
-        // the button when the carry hands back to it.
-        model.isExpanded && (model.isHoveringSettings || model.isHoveringMove
-                             || model.carry?.fromHover == true)
-    }
-
-    /// Which way the grip is from the settings button, on screen.
-    private var gripDirection: CGPoint {
-        let d = model.edge.alongDirection
-        let away: CGFloat = model.gripAlong >= model.orbAlong ? 1 : -1
-        return CGPoint(x: d.x * away, y: d.y * away)
-    }
-
-    /// Out on a drawn-out ease, a beat after the button so there is a button
-    /// to come out of; back in quicker, as the arcs go home.
-    static let gripDivide = Animation.timingCurve(0.35, 0, 0.25, 1, duration: 0.42).delay(0.02)
-    static let gripHover = Animation.spring(response: 0.22, dampingFraction: 0.55)
-    static let gripReturn = Animation.easeIn(duration: 0.2)
 
     private func tooltipLength(_ snapshot: ProviderSnapshot) -> CGFloat {
         model.edge.isVertical ? cardAcross(snapshot) : NotchLayout.cardWidth
@@ -1156,4 +1247,30 @@ struct GooNeck: Shape {
 private struct MergedSpanKey: Equatable {
     let lead: CGFloat
     let length: CGFloat
+}
+
+private struct PlacedNotchSilhouette: Shape {
+    var shape: SideNotchShape
+    var body: CGRect
+    var scale: CGFloat
+
+    typealias FrameData = AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>>
+    var animatableData: AnimatablePair<SideNotchShape.AnimatableData, FrameData> {
+        get {
+            AnimatablePair(shape.animatableData, AnimatablePair(
+                AnimatablePair(body.minX, body.minY), AnimatablePair(body.width, body.height)))
+        }
+        set {
+            shape.animatableData = newValue.first
+            body = CGRect(x: newValue.second.first.first, y: newValue.second.first.second,
+                          width: newValue.second.second.first, height: newValue.second.second.second)
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        guard body.width > 0, body.height > 0 else { return Path() }
+        return shape.path(in: CGRect(x: 0, y: 0, width: body.width / scale, height: body.height / scale))
+            .applying(CGAffineTransform(scaleX: scale, y: scale))
+            .applying(CGAffineTransform(translationX: body.minX, y: body.minY))
+    }
 }

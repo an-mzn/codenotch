@@ -188,6 +188,242 @@ final class CursorGeometryTests: XCTestCase {
         }
     }
 
+    func testHoverExtensionChangesTheNotchSilhouetteItself() {
+        let bounds = CGRect(x: 0, y: 0, width: 50, height: 240)
+        var shape = SideNotchShape(edge: .right)
+        shape.hoverCentre = 120
+        shape.hoverSpan = 74
+        shape.hoverFullSpan = 74
+        XCTAssertFalse(shape.path(in: bounds).contains(CGPoint(x: -60, y: 120)))
+
+        shape.hoverDepth = 170
+        let extended = shape.path(in: bounds)
+        XCTAssertTrue(extended.contains(CGPoint(x: -60, y: 120)))
+        XCTAssertFalse(extended.contains(CGPoint(x: -60, y: 61)))
+        XCTAssertTrue(extended.contains(CGPoint(x: 25, y: 79)))
+
+        shape.hoverCentre = 150
+        let moved = shape.path(in: bounds)
+        XCTAssertTrue(moved.contains(CGPoint(x: -100, y: 150)))
+        XCTAssertFalse(moved.contains(CGPoint(x: -100, y: 90)))
+    }
+
+    func testHoverContourCoversTextNearBothNotchEnds() {
+        let bounds = CGRect(x: 0, y: 0, width: 50, height: 310)
+        for centre in [CGFloat(74), CGFloat(155), CGFloat(236)] {
+            var shape = SideNotchShape(edge: .right)
+            shape.hoverCentre = centre
+            shape.hoverSpan = CompactAIHoverCard.size.height
+            shape.hoverFullSpan = CompactAIHoverCard.size.height
+            shape.hoverDepth = 170
+            let outline = shape.path(in: bounds)
+            for y in [centre - 27, centre + 27] {
+                XCTAssertTrue(outline.contains(CGPoint(x: -85, y: y)),
+                              "The notch must cover the label at \(centre), \(y)")
+            }
+        }
+    }
+
+    func testCompactDollarAllowanceAndWidth() throws {
+        XCTAssertEqual(try XCTUnwrap(CompactAIHoverCard.remainingUSD(spent: 1_200, usedFraction: 0.4)),
+                       1_800, accuracy: 0.01)
+        XCTAssertNil(CompactAIHoverCard.remainingUSD(spent: 0, usedFraction: 0))
+        XCTAssertEqual(CompactAIHoverCard.remainingUSD(spent: 100, usedFraction: 1), 0)
+        let snapshot = ProviderSnapshot(id: "fixture", displayName: "Large balance", glyph: .openai,
+                                        fidelity: .official, status: .ok, windows: [
+            LimitWindow(id: "weekly", label: "Weekly limit", usedFraction: 0.4,
+                        money: UsageMoneyBreakdown(currency: "USD", spent: 18_789, remaining: 27_034))
+        ])
+        XCTAssertGreaterThan(CompactAIHoverCard.size(for: snapshot, edge: .right).width,
+                             CompactAIHoverCard.size.width)
+    }
+
+    func testCompactHoverRendersFullHeightLabelsInsideTheContour() throws {
+        let m = model()
+        m.compactAIHover = true
+        m.surfaceStyle = .solid
+        m.snapshots = ["Account One", "Account Two", "Account Three"].map { name in
+            ProviderSnapshot(id: "fixture-\(name)", displayName: name, glyph: .openai,
+                             fidelity: .official, status: .ok, windows: [
+                                LimitWindow(id: "weekly", label: "Weekly limit", usedFraction: 0.39,
+                                            money: UsageMoneyBreakdown(currency: "USD", spent: 1_234, remaining: 2_345))
+                             ])
+        }
+        let size = m.panelSize
+        let scale: CGFloat = 2
+        let directory = URL(fileURLWithPath: "/tmp/codenotch-label-preview", isDirectory: true)
+        for index in m.snapshots.indices {
+            m.hoveredIndex = index
+            let g = geometry(m, size: size)
+            let card = try XCTUnwrap(g.compactHoverRect(index: index))
+            let renderer = ImageRenderer(content: NotchRootView(model: m)
+                .frame(width: size.width, height: size.height)
+                .environment(\.colorScheme, .dark))
+            renderer.scale = scale
+            let image = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            let expectedRenderer = ImageRenderer(content: CompactAIHoverCard(
+                snapshot: m.snapshots[index], edge: .right, drawsBackground: false)
+                .environment(\.colorScheme, .dark))
+            expectedRenderer.scale = scale
+            let expected = NSBitmapImageRep(cgImage: try XCTUnwrap(expectedRenderer.cgImage))
+
+            func brightPixels(_ bitmap: NSBitmapImageRep, in rect: CGRect) -> Int {
+                let x0 = max(0, Int(rect.minX.rounded(.down)))
+                let y0 = max(0, Int(rect.minY.rounded(.down)))
+                let x1 = min(bitmap.pixelsWide, Int(rect.maxX.rounded(.up)))
+                let y1 = min(bitmap.pixelsHigh, Int(rect.maxY.rounded(.up)))
+                var count = 0
+                guard x0 < x1, y0 < y1 else { return 0 }
+                for y in y0..<y1 {
+                    for x in x0..<x1 {
+                        if let c = bitmap.colorAt(x: x, y: y),
+                           let rgb = c.usingColorSpace(.deviceRGB),
+                           rgb.alphaComponent > 0.7,
+                           rgb.redComponent + rgb.greenComponent + rgb.blueComponent > 2.0 {
+                            count += 1
+                        }
+                    }
+                }
+                return count
+            }
+            let textRegion = CGRect(x: 0, y: 0, width: card.width - 12, height: card.height)
+            let expectedCount = brightPixels(expected, in: textRegion.applying(CGAffineTransform(scaleX: scale, y: scale)))
+            let drawnRegion = textRegion.offsetBy(dx: card.minX, dy: card.minY)
+                .applying(CGAffineTransform(scaleX: scale, y: scale))
+            let drawnCount = brightPixels(image, in: drawnRegion)
+            XCTAssertGreaterThan(expectedCount, 100)
+            XCTAssertGreaterThanOrEqual(Double(drawnCount), Double(expectedCount) * 0.95,
+                                        "The complete label should be visible on ring \(index)")
+            if FileManager.default.fileExists(atPath: directory.path) {
+                try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                    .write(to: directory.appendingPathComponent("ring-\(index).png"))
+            }
+        }
+    }
+
+    func testHoverContourStartsAsABulgeAndKeepsItsShapeBetweenRings() {
+        let bounds = CGRect(x: 0, y: 0, width: 50, height: 300)
+        var shape = SideNotchShape(edge: .right)
+        shape.hoverCentre = 150
+        shape.hoverFullSpan = 74
+        shape.hoverSpan = 18
+        shape.hoverDepth = 58
+        let shallow = shape.path(in: bounds)
+        let thickness = (90...210).filter { shallow.contains(CGPoint(x: -12, y: CGFloat($0))) }.count
+        XCTAssertGreaterThan(thickness, 24, "thickness should lead the growing extension")
+
+        shape.hoverSpan = 74
+        shape.hoverDepth = 170
+        let stationary = shape.path(in: bounds)
+        let stationarySpan = (75...225).filter { stationary.contains(CGPoint(x: -60, y: CGFloat($0))) }.count
+        shape.hoverTravelOrigin = 100
+        shape.hoverTravelTarget = 200
+        let travelling = shape.path(in: bounds)
+        let travellingSpan = (75...225).filter { travelling.contains(CGPoint(x: -60, y: CGFloat($0))) }.count
+        XCTAssertEqual(travellingSpan, stationarySpan, "travel should keep the lobe thickness steady")
+    }
+
+    func testCompactLobeWidthInterpolatesWithoutOvershootingBetweenProviders() {
+        let bounds = CGRect(x: 0, y: 0, width: 60, height: 330)
+        let centres: [CGFloat] = [75, 165, 255]
+        let widths: [CGFloat] = [164, 211, 258]
+        for source in centres.indices {
+            for destination in centres.indices where source != destination {
+                var start = SideNotchShape(edge: .right)
+                start.hoverSpan = 98
+                start.hoverFullSpan = 98
+                start.hoverCentre = centres[source]
+                start.hoverDepth = widths[source]
+                var end = start
+                end.hoverCentre = centres[destination]
+                end.hoverDepth = widths[destination]
+                end.hoverTravelOrigin = centres[source]
+                end.hoverTravelTarget = centres[destination]
+                let initial = start.animatableData
+                let delta = end.animatableData - initial
+                let growing = widths[destination] > widths[source]
+                var lastWidth = widths[source]
+                for step in 0...60 {
+                    var sample = end
+                    var offset = delta
+                    offset.scale(by: Double(step) / 60)
+                    sample.animatableData = initial + offset
+                    let width = -sample.path(in: bounds).boundingRect.minX
+                    XCTAssertEqual(width, sample.hoverDepth, accuracy: 0.8)
+                    XCTAssertTrue(growing ? width >= lastWidth - 0.8 : width <= lastWidth + 0.8,
+                                  "Width should change monotonically on every frame")
+                    lastWidth = width
+                }
+                XCTAssertEqual(lastWidth, widths[destination], accuracy: 0.8)
+            }
+        }
+    }
+
+    func testCompactHoverCardAttachesToTheActiveRingOnEveryEdge() throws {
+        for edge in NotchEdge.allCases {
+            let m = model(edge: edge)
+            let g = geometry(m)
+            XCTAssertNil(g.compactHoverRect(index: 0))
+            m.compactAIHover = true
+
+            let first = try XCTUnwrap(g.compactHoverRect(index: 0))
+            let second = try XCTUnwrap(g.compactHoverRect(index: 1))
+            XCTAssertEqual(first.size, CompactAIHoverCard.size)
+            XCTAssertEqual(g.tooltipRect(index: 0), first)
+            XCTAssertTrue(first.intersects(g.notchRect))
+            XCTAssertNotEqual(g.placement.along(of: CGPoint(x: first.midX, y: first.midY)),
+                              g.placement.along(of: CGPoint(x: second.midX, y: second.midY)))
+        }
+    }
+
+    func testEndLobesAlignWithTheOuterBodyEdges() throws {
+        let m = model()
+        m.compactAIHover = true
+        let g = geometry(m)
+        let top = try XCTUnwrap(g.compactHoverRect(index: 0))
+        let bottom = try XCTUnwrap(g.compactHoverRect(index: m.snapshots.count - 1))
+        XCTAssertEqual(top.minY, m.cellWing.lead + m.leadAllowance * m.sizeScale, accuracy: 0.01)
+        XCTAssertEqual(bottom.maxY, m.cellWing.lead + m.cellWing.length - m.endAllowance * m.sizeScale, accuracy: 0.01)
+    }
+
+    func testClickTogglesDetailedCardAndAllowsItsInteraction() throws {
+        let (controller, _) = try foldedController()
+        defer { controller.stop() }
+        controller.apply(.edgeHover)
+        controller.model.compactAIHover = true
+        controller.model.isExpanded = true
+        let frame = try XCTUnwrap(controller.panelFrameForTesting)
+        let m = controller.model
+        let initial = geometry(m, size: frame.size)
+        let ring = initial.placement.point(along: m.ringAlong(index: 0, in: m.cellWing),
+                                           across: m.notchDrawnDepth / 2)
+        let click = CGPoint(x: ring.x, y: frame.height - ring.y)
+        let panel = try XCTUnwrap(controller.panelContentViewForTesting?.window as? NotchPanel)
+        func press(clickCount: Int) throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: click, modifierFlags: [],
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 1,
+                clickCount: clickCount, pressure: 1))
+            panel.sendEvent(event)
+        }
+        controller.cursorMoved(at: ring)
+        XCTAssertEqual(m.hoveredIndex, 0)
+        XCTAssertNotNil(initial.compactHoverRect(index: 0))
+
+        try press(clickCount: 1)
+        XCTAssertTrue(m.showsDetailedHover(at: 0))
+        let detailedGeometry = geometry(m, size: frame.size)
+        XCTAssertNil(detailedGeometry.compactHoverRect(index: 0))
+        let details = try XCTUnwrap(detailedGeometry.tooltipRect(index: 0))
+        controller.cursorMoved(at: CGPoint(x: details.midX, y: details.midY))
+        XCTAssertFalse(controller.foldScheduledForTesting)
+        XCTAssertEqual(m.hoveredIndex, 0)
+
+        controller.cursorMoved(at: ring)
+        try press(clickCount: 2)
+        XCTAssertFalse(m.showsDetailedHover(at: 0))
+        XCTAssertNotNil(geometry(m, size: frame.size).compactHoverRect(index: 0))
+    }
+
     func testOpeningRefreshesGeometryAfterSynchronousOnLook() throws {
         let controller = NotchWindowController()
         controller.show()
@@ -251,6 +487,162 @@ final class CursorGeometryTests: XCTestCase {
         let along = g.placement.along(of: CGPoint(x: g.restingRect.midX, y: g.restingRect.midY))
         let pillDepth = m.restingDepth * m.sizeScale + m.edgeGap
         return g.placement.point(along: along, across: (pillDepth + m.wakeDepth) / 2)
+    }
+
+    func testEdgeHoverRevealsImmediatelyAcrossTheWiderStrip() throws {
+        let (controller, g) = try foldedController()
+        defer { controller.stop() }
+        controller.apply(.edgeHover)
+        controller.apply(sessionActive: true)
+        controller.peek(for: 5, focusing: nil)
+        XCTAssertTrue(controller.model.isConcealed)
+
+        controller.mouseButtonHeld = { false }
+        let center = CGPoint(x: g.restingRect.midX, y: g.restingRect.midY)
+        let along = g.placement.along(of: center)
+        controller.cursorMoved(at: g.placement.point(along: along, across: 19))
+        XCTAssertFalse(controller.model.isExpanded)
+
+        let edge = g.placement.point(along: along, across: 17)
+        controller.cursorMoved(at: edge)
+        XCTAssertTrue(controller.model.isExpanded)
+        XCTAssertFalse(controller.model.isConcealed)
+
+        controller.foldForFullScreen()
+        XCTAssertTrue(controller.model.isConcealed)
+        if !controller.model.mergesWithCutout {
+            XCTAssertEqual(controller.model.notchDepth, 0)
+        }
+        controller.apply(.onHover)
+        XCTAssertFalse(controller.model.isConcealed)
+        XCTAssertGreaterThan(controller.model.notchDepth, 0)
+    }
+
+    func testQuickSettingsKeepsTheNotchOpenAndUsesTheExistingSettingsAction() throws {
+        let (controller, _) = try foldedController()
+        defer { controller.stop() }
+        let suite = "quick-settings-test-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        controller.model.quickSettingsPreferences = Preferences(defaults: defaults)
+        controller.model.surfaceStyle = .solid
+        controller.model.onCloseQuickSettings = { [weak controller] in controller?.closeQuickSettings() }
+        controller.apply(.edgeHover)
+        controller.model.isExpanded = true
+        controller.model.hoveredIndex = 0
+        controller.toggleQuickSettings()
+        XCTAssertTrue(controller.model.quickSettingsOpen)
+        XCTAssertNil(controller.model.hoveredIndex)
+        let frame = try XCTUnwrap(controller.panelFrameForTesting)
+        let g = geometry(controller.model, size: frame.size)
+        XCTAssertTrue(CGRect(origin: .zero, size: frame.size).contains(g.quickSettingsRect))
+        controller.cursorMoved(at: CGPoint(x: -100, y: -100))
+        XCTAssertTrue(controller.model.quickSettingsOpen)
+        XCTAssertTrue(controller.model.isExpanded)
+        XCTAssertFalse(controller.foldScheduledForTesting)
+
+        let renderer = ImageRenderer(content: NotchRootView(model: controller.model)
+            .frame(width: frame.width, height: frame.height)
+            .environment(\.colorScheme, .dark))
+        renderer.scale = 2
+        let image = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        if FileManager.default.fileExists(atPath: "/tmp/codenotch-label-preview") {
+            try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                .write(to: URL(fileURLWithPath: "/tmp/codenotch-label-preview/quick-settings.png"))
+        }
+        let cashAccounts = ["Account One", "Account Two", "Account Three"].map { name in
+            ProviderSnapshot(id: "fixture-\(name)", displayName: name, glyph: .openai,
+                             fidelity: .official, status: .ok, windows: [
+                LimitWindow(id: "weekly", label: "Weekly", usedFraction: 0.4,
+                            money: UsageMoneyBreakdown(currency: "USD", spent: 1234, remaining: 2345))
+            ])
+        }
+        let costsRenderer = ImageRenderer(content: QuickSettingsCard(
+            preferences: try XCTUnwrap(controller.model.quickSettingsPreferences),
+            snapshots: cashAccounts, onClose: {}, onAdvanced: {}, initialTab: .costs)
+            .frame(width: QuickSettingsCard.size.width, height: QuickSettingsCard.size.height)
+            .background(.black))
+        costsRenderer.scale = 2
+        let costsImage = NSBitmapImageRep(cgImage: try XCTUnwrap(costsRenderer.cgImage))
+        if FileManager.default.fileExists(atPath: "/tmp/codenotch-label-preview") {
+            try XCTUnwrap(costsImage.representation(using: .png, properties: [:]))
+                .write(to: URL(fileURLWithPath: "/tmp/codenotch-label-preview/quick-costs.png"))
+        }
+        var openedAdvanced = false
+        controller.onOpenSettings = { openedAdvanced = true }
+        controller.openAdvancedSettings()
+        XCTAssertTrue(openedAdvanced)
+        XCTAssertFalse(controller.model.quickSettingsOpen)
+
+        let preferences = try XCTUnwrap(controller.model.quickSettingsPreferences)
+        let previousVisibility = preferences.notchVisibility
+        var draft = QuickSettingsCard.Draft(preferences)
+        draft.visibility = previousVisibility == .alwaysShow ? .edgeHover : .alwaysShow
+        draft.reading = .left
+        draft.size = .small
+        draft.customSize = false
+        draft.compactHover = true
+        XCTAssertEqual(preferences.notchVisibility, previousVisibility)
+        draft.apply(to: preferences)
+        XCTAssertEqual(preferences.notchVisibility, draft.visibility)
+        XCTAssertTrue(preferences.showsNotchReadings)
+        XCTAssertTrue(preferences.showsRemainingInNotch)
+        XCTAssertEqual(preferences.notchSize, .small)
+        XCTAssertTrue(preferences.compactAIHover)
+    }
+
+    func testScreenshotSelectionRetainsHoverUntilCaptureEnds() throws {
+        let (controller, _) = try foldedController()
+        defer { controller.stop() }
+        controller.apply(.edgeHover)
+        controller.model.compactAIHover = true
+        controller.model.isExpanded = true
+        controller.model.hoveredIndex = 0
+        var capturing = true
+        controller.screenshotIsActive = { capturing }
+
+        let frame = try XCTUnwrap(controller.panelFrameForTesting)
+        let outside = CGPoint(x: -100, y: -100)
+        let panel = try XCTUnwrap(controller.panelContentViewForTesting?.window)
+        controller.cursorMoved(at: outside)
+        XCTAssertEqual(controller.model.hoveredIndex, 0)
+        XCTAssertTrue(controller.model.isExpanded)
+        XCTAssertFalse(controller.foldScheduledForTesting)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        let g = geometry(controller.model, size: frame.size)
+        let otherRing = g.placement.point(along: controller.model.ringAlong(index: 1, in: controller.model.cellWing),
+                                          across: controller.model.notchDrawnDepth / 2)
+        controller.cursorMoved(at: otherRing)
+        XCTAssertEqual(controller.model.hoveredIndex, 0)
+        controller.foldForFullScreen()
+        XCTAssertTrue(controller.model.isExpanded)
+
+        capturing = false
+        controller.cursorMoved(at: outside)
+        XCTAssertTrue(controller.foldScheduledForTesting)
+        XCTAssertNil(controller.model.hoveredIndex)
+    }
+
+    func testUsageCardHoverSchedulesFoldInRevealAtEdgeMode() throws {
+        let (controller, _) = try foldedController()
+        defer { controller.stop() }
+        controller.apply(.edgeHover)
+        controller.model.isExpanded = true
+        controller.model.hoveredIndex = 0
+
+        let frame = try XCTUnwrap(controller.panelFrameForTesting)
+        let g = geometry(controller.model, size: frame.size)
+        let notch = CGPoint(x: g.notchRect.midX, y: g.notchRect.midY)
+        let card = try XCTUnwrap(g.tooltipRect(index: 0))
+        let cardCenter = CGPoint(x: card.midX, y: card.midY)
+        XCTAssertFalse(g.liveRect(gripRevealed: false).contains(cardCenter))
+
+        controller.cursorMoved(at: cardCenter)
+        XCTAssertTrue(controller.foldScheduledForTesting)
+
+        controller.cursorMoved(at: notch)
+        XCTAssertFalse(controller.foldScheduledForTesting)
     }
 
     func testFoldedPillOpensOnContact() throws {
@@ -376,8 +768,7 @@ final class CursorGeometryTests: XCTestCase {
                                    as? NotchHostingView<NotchRootView>)
         let m = controller.model
         let p = NotchPlacement(edge: m.edge, panelSize: frame.size)
-        let expected = originalNotch(m, p).union(originalHandle(m, p,
-                                                grip: m.isHoveringSettings || m.isHoveringMove))
+        let expected = originalNotch(m, p).union(originalHandle(m, p, grip: false))
         XCTAssertEqual(hosting.interactiveRects.first, expected, file: file, line: line)
     }
 

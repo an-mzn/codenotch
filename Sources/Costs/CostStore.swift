@@ -791,6 +791,31 @@ extension CostStore {
         return out
     }
 
+    /// Sum only priced turns in the active period. Group by model so a
+    /// month of local transcripts does not require a price lookup per turn.
+    func compactSpend(from: Int, to: Int, pricer: Pricer) -> Double? {
+        guard from <= to else { return nil }
+        var result: Double?
+        queue.sync {
+            let sql = "SELECT model, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write)"
+                + " FROM usage_event WHERE ts >= ?1 AND ts <= ?2 GROUP BY model"
+            guard let statement = prepare(sql) else { return }
+            defer { sqlite3_finalize(statement) }
+            sqlite3_bind_int64(statement, 1, Int64(from))
+            sqlite3_bind_int64(statement, 2, Int64(to))
+            while sqlite3_step(statement) == SQLITE_ROW {
+                guard let amount = pricer.local(
+                    model: text(statement, 0) ?? "",
+                    input: Int(sqlite3_column_int64(statement, 1)),
+                    output: Int(sqlite3_column_int64(statement, 2)),
+                    cacheRead: Int(sqlite3_column_int64(statement, 3)),
+                    cacheWrite: Int(sqlite3_column_int64(statement, 4))) else { continue }
+                result = (result ?? 0) + amount
+            }
+        }
+        return result
+    }
+
     /// Share of the weekly limit attributed to each project, summed over the
     /// intervals that ended in [from, to]. In percent of the weekly allowance.
     func attributedWeeklyPct(from: Int, to: Int) -> [String: Double] { attributedPct(window: .weekly, from: from, to: to) }

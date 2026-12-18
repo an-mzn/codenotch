@@ -79,7 +79,35 @@ final class NotchViewModel: ObservableObject {
     /// rather than SwiftUI's `.onHover`: the panel ignores mouse events until
     /// the cursor is over it, so SwiftUI cannot see the crossing that turns
     /// event handling on in the first place.
-    @Published var hoveredIndex: Int?
+    @Published var hoveredIndex: Int? {
+        didSet {
+            guard oldValue != hoveredIndex else { return }
+            if let index = hoveredIndex {
+                hoverTransitionOriginIndex = oldValue ?? index
+            }
+            if compactDetailProviderID != nil, hoveredSnapshot?.id != compactDetailProviderID {
+                compactDetailProviderID = nil
+            }
+        }
+    }
+    private(set) var hoverTransitionOriginIndex: Int?
+    @Published private(set) var compactDetailProviderID: String?
+
+    func supportsCompactHover(at index: Int) -> Bool {
+        guard compactAIHover, snapshots.indices.contains(index) else { return false }
+        let snapshot = snapshots[index]
+        return snapshot.kind == .usage && snapshot.id != TasksProvider.providerID
+    }
+
+    func showsDetailedHover(at index: Int) -> Bool {
+        snapshots.indices.contains(index) && compactDetailProviderID == snapshots[index].id
+    }
+
+    func toggleCompactDetail(at index: Int) {
+        guard supportsCompactHover(at: index) else { return }
+        hoveredIndex = index
+        compactDetailProviderID = showsDetailedHover(at: index) ? nil : snapshots[index].id
+    }
     /// Frames reported by the rendered cells, in the panel's coordinates.
     var renderedCellFrames: [String: CGRect] = [:]
     /// Ticked on refresh so the "Resets in N min" copy stays honest.
@@ -95,6 +123,9 @@ final class NotchViewModel: ObservableObject {
 
     /// Whether the notch is open or folded away to its pill.
     @Published var isExpanded = false
+    @Published var compactAIHover = false
+    @Published var concealsWhenFolded = false
+    var isConcealed: Bool { concealsWhenFolded && !isExpanded }
     /// Clicked open, so it stays open until clicked shut again. A gesture,
     /// not a setting: it lasts as long as this session of looking at it.
     @Published var isPinned = false
@@ -138,9 +169,7 @@ final class NotchViewModel: ObservableObject {
     }
     /// The settings handle is under the cursor.
     @Published var isHoveringSettings = false
-    /// The six-dot grip beside the settings button is under the cursor.
-    @Published var isHoveringMove = false
-    /// The notch being carried — by its dots or ⌥-drag — and set down: what
+    /// The notch being carried — by the settings button or ⌥-drag — and set down: what
     /// its settings handle's end shows meanwhile. See `CarriedHandle`.
     @Published var carry: Carry?
 
@@ -161,6 +190,10 @@ final class NotchViewModel: ObservableObject {
     /// the one action people actually get stuck without a second, ordinary
     /// route that only needs SwiftUI's own gesture recognition to work.
     var onOpenSettings: (() -> Void)?
+    var quickSettingsPreferences: Preferences?
+    @Published var quickSettingsOpen = false
+    var onCloseQuickSettings: (() -> Void)?
+    var onAdvancedSettings: (() -> Void)?
     /// An update offered in the notch, and how far along taking it is — see
     /// `UpdateCard`.
     @Published var updatePrompt: UpdatePrompt?
@@ -1514,6 +1547,7 @@ final class NotchViewModel: ObservableObject {
     /// states — see `mergedScale`.
     var notchDepth: CGFloat {
         if mergesWithCutout { return contentDepth }
+        if isConcealed { return 0 }
         return isExpanded ? NotchLayout.bodyDepth(for: edge) : NotchLayout.pillWidth
     }
 

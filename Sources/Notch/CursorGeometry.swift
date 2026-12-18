@@ -151,9 +151,54 @@ final class CursorGeometry {
         model.isExpanded ? liveRect(gripRevealed: gripRevealed) : restingRect
     }
 
+    /// The settings surface grows inward from the same bezel and finishes
+    /// beside the gear. Its interactive area follows the rendered panel.
+    var quickSettingsRect: CGRect {
+        let desired = QuickSettingsCard.size
+        let length = min(model.edge.isVertical ? desired.height : desired.width,
+                         max(1, placement.panelLength - 48))
+        let depth = min(model.edge.isVertical ? desired.width : desired.height,
+                        max(1, placement.panelDepth - 20))
+        let centre = model.cardAlong(centredOn: model.edge.isVertical
+            ? cellWing.lead + cellWing.length - model.endAllowance * model.sizeScale - length / 2
+            : cellWing.lead + cellWing.length / 2, length: length + 36)
+        return placement.rect(along: centre - length / 2, across: 8,
+                              length: length, depth: depth)
+    }
+
+    func compactHoverRect(index: Int, includingDetailed: Bool = false) -> CGRect? {
+        guard model.supportsCompactHover(at: index),
+              includingDetailed || !model.showsDetailedHover(at: index) else { return nil }
+        let size = CompactAIHoverCard.size(for: model.snapshots[index], edge: model.edge)
+        let along = model.edge.isVertical ? size.height : size.width
+        let depth = model.edge.isVertical ? size.width : size.height
+        let centre: CGFloat
+        if model.edge.isVertical, model.snapshots.count > 1, !model.mergesWithCutout, index == 0 {
+            // The first lobe's top continues the top of the notch body.
+            centre = cellWing.lead + model.leadAllowance * model.sizeScale + along / 2
+        } else if model.edge.isVertical, model.snapshots.count > 1, !model.mergesWithCutout,
+                  index == model.snapshots.count - 1 {
+            // The last lobe's bottom continues the bottom of the notch body.
+            centre = cellWing.lead + cellWing.length - model.endAllowance * model.sizeScale - along / 2
+        } else if let frame = model.renderedCellFrames[model.snapshots[index].id], !frame.isEmpty {
+            centre = model.edge.isVertical
+                ? frame.minY + min(frame.height, NotchLayout.ringDiameter * model.sizeScale) / 2
+                : frame.midX
+        } else {
+            let readingOffset = model.edge.isVertical && !model.showsCellReading
+                ? (NotchLayout.cellExtent - NotchLayout.ringDiameter) * model.sizeScale / 2 : 0
+            centre = ringAlong(index: index) + readingOffset
+        }
+        let visibleCentre = model.cardAlong(centredOn: centre, length: along)
+        return placement.rect(along: visibleCentre - along / 2,
+                              across: model.notchDrawnDepth + model.edgeGap - 8,
+                              length: along, depth: depth)
+    }
+
     /// The card, its tail, and the gap between the tail and the notch — so
     /// sliding the pointer off the notch and onto the card never leaves it.
     func tooltipRect(index: Int) -> CGRect? {
+        if let compact = compactHoverRect(index: index) { return compact }
         if let cached = tooltipRects[index] { return cached }
         guard model.snapshots.indices.contains(index) else { return nil }
         let snapshot = model.snapshots[index]

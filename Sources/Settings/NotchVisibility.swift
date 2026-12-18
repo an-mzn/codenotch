@@ -2,15 +2,13 @@ import Foundation
 
 /// How much of itself the notch shows when you are not using it.
 ///
-/// Three states rather than the two that get asked for, because the default is
-/// neither: at rest the notch is already a small pill that opens on contact.
-/// Offering only "always" and "hidden" would quietly delete the behaviour the
-/// app was designed around.
 enum NotchVisibility: String, CaseIterable, Identifiable {
     /// Pinned open. The readings are always on screen.
     case alwaysShow
     /// A pill at the edge that unfolds when the pointer reaches it. The default.
     case onHover
+    /// An invisible activation strip at the edge.
+    case edgeHover
     /// Nothing on screen at all.
     case hidden
 
@@ -20,6 +18,7 @@ enum NotchVisibility: String, CaseIterable, Identifiable {
         switch self {
         case .alwaysShow: return L10n.t("Always show")
         case .onHover:    return L10n.t("Show on hover")
+        case .edgeHover:  return L10n.t("Reveal at edge")
         case .hidden:     return L10n.t("Hide")
         }
     }
@@ -30,6 +29,8 @@ enum NotchVisibility: String, CaseIterable, Identifiable {
             return L10n.t("The notch stays open with every reading visible.")
         case .onHover:
             return L10n.t("A small pill at the screen edge that opens when you reach it.")
+        case .edgeHover:
+            return L10n.t("Hidden until the pointer reaches the notch’s screen edge.")
         case .hidden:
             // Names the menu bar route: with the notch off screen the readings
             // live in the menu bar menu instead, so Hide plus App icon "Menu

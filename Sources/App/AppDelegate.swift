@@ -553,7 +553,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 phoneLinkPairing: phonePairing, phoneLinkRegistry: phoneRegistry, phoneLinkServerStatus: serverStatus
             )
             // The gear toggles; everything else that opens settings opens it.
-            fleet.onOpenSettings = { [weak settings] in settings?.toggle() }
+            fleet.quickSettingsPreferences = preferences
+            fleet.onOpenSettings = { [weak settings] in settings?.show() }
             // A session row answers where it runs by taking you there.
             fleet.onFocusSession = { pid in
                 Task { _ = await SessionFocus.focus(pid: pid) }
@@ -884,6 +885,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     fleet?.apply(watchLimit: watch, criticalLimit: critical)
                     statusItem?.watchLimit = watch
                     statusItem?.criticalLimit = critical
+                }
+                .store(in: &cancellables)
+
+            preferences.$compactAIHover
+                .dropFirst()
+                .removeDuplicates()
+                .receive(on: RunLoop.main)
+                .sink { [weak fleet] enabled in
+                    fleet?.apply(compactAIHover: enabled)
+                    if enabled { CostModels.all.forEach { $0.reload() } }
                 }
                 .store(in: &cancellables)
 
@@ -1290,6 +1301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fleet.apply(typographyScale: preferences.fontSizeOption.scale)
         fleet.apply(weeklyRing: preferences.weeklyRing)
         fleet.apply(weeklyRingDashed: preferences.weeklyRingDashed)
+        fleet.apply(compactAIHover: preferences.compactAIHover)
         fleet.apply(showsNotchReadings: preferences.showsNotchReadings)
         fleet.apply(weeklyReading: preferences.weeklyReading)
         fleet.apply(showsRemainingInNotch: preferences.showsRemainingInNotch)

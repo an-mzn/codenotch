@@ -207,15 +207,24 @@ struct SideNotchShape: Shape {
     typealias DipData = AnimatablePair<AnimatablePair<CGFloat, CGFloat>,
                                        AnimatablePair<AnimatablePair<CGFloat, CGFloat>,
                                                       AnimatablePair<CGFloat, CGFloat>>>
-    var animatableData: AnimatablePair<
+    var hoverCentre: CGFloat = 0
+    var hoverSpan: CGFloat = 0
+    var hoverDepth: CGFloat = 0
+    var hoverTravelOrigin: CGFloat?
+    var hoverTravelTarget: CGFloat?
+    var hoverFullSpan: CGFloat = 0
+
+    typealias BodyData = AnimatablePair<
         AnimatablePair<AnimatablePair<CGFloat, CGFloat>,
                        AnimatablePair<AnimatablePair<CGFloat, CGFloat>,
                                       AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>>>>,
-        DipData> {
+        DipData>
+    typealias HoverData = AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>>
+    var animatableData: AnimatablePair<BodyData, HoverData> {
         get {
             let d = dip ?? Dip(from: 0, to: 0, depth: 0, reach: 0,
                                easesBefore: false, easesAfter: false, amount: 0)
-            return AnimatablePair(
+            let body = BodyData(
                 AnimatablePair(AnimatablePair(cornerRadius, filletRadius ?? 0),
                                AnimatablePair(AnimatablePair(filletDepth ?? 0, trailingFlare),
                                               AnimatablePair(bezelHidden,
@@ -223,9 +232,13 @@ struct SideNotchShape: Shape {
                 AnimatablePair(AnimatablePair(d.from, d.to),
                                AnimatablePair(AnimatablePair(d.depth, d.reach),
                                               AnimatablePair(d.corner, d.amount))))
+            return AnimatablePair(body, AnimatablePair(hoverCentre, AnimatablePair(hoverSpan, hoverDepth)))
         }
         set {
-            let shape = newValue.first
+            let shape = newValue.first.first
+            hoverCentre = newValue.second.first
+            hoverSpan = newValue.second.second.first
+            hoverDepth = newValue.second.second.second
             cornerRadius = shape.first.first
             if filletRadius != nil { filletRadius = shape.first.second }
             if filletDepth != nil { filletDepth = shape.second.first.first }
@@ -234,7 +247,7 @@ struct SideNotchShape: Shape {
             leadingJoin = shape.second.second.second.first
             trailingJoin = shape.second.second.second.second
             if dip != nil {
-                let d = newValue.second
+                let d = newValue.first.second
                 dip?.from = d.first.first
                 dip?.to = d.first.second
                 dip?.depth = d.second.first.first
@@ -251,11 +264,11 @@ struct SideNotchShape: Shape {
         // rect turned on its side. The bezel is at `maxX`.
         let depth = edge.isVertical ? rect.width : rect.height
         let length = edge.isVertical ? rect.height : rect.width
-        let canonical = canonicalPath(
-            in: CGRect(x: 0, y: 0, width: depth, height: length),
-            flare: filletRadius ?? curlRadius,
-            flareDepth: filletDepth
-        )
+        let canonicalBounds = CGRect(x: 0, y: 0, width: depth, height: length)
+        let original = canonicalPath(in: canonicalBounds,
+                                     flare: filletRadius ?? curlRadius,
+                                     flareDepth: filletDepth)
+        let canonical = deformedHoverPath(original, in: canonicalBounds)
 
         // **The copy on the left of the hole is this shape reflected**, and it
         // is reflected here, in the path, rather than by the view.
@@ -701,5 +714,195 @@ struct SideNotchShape: Shape {
         if hidden > 0 { path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY)) }
         path.closeSubpath()
         return path
+    }
+    /// Deform the original outline instead of splicing a second card onto
+    /// its straight side. The same smoother step used by the hardware-hole
+    /// bridge spreads a local change in depth into the adjacent flares.
+    private func deformedHoverPath(_ original: Path, in rect: CGRect) -> Path {
+        guard hoverDepth > 0.001, hoverSpan > 0.001, rect.width > 0 else { return original }
+
+        // The first part of the motion is a rounded bulge of the notch.
+        // Its thickness develops before its full reach, and survives until
+        // the last part of the return, rather than extruding a thin plank.
+        let fullSpan = max(hoverFullSpan, hoverSpan)
+        let fraction = min(1, max(0, hoverSpan / max(fullSpan, 0.001)))
+        let half = fullSpan * pow(fraction, 0.44) / 2
+        let target = hoverTravelTarget ?? hoverCentre
+        let origin = hoverTravelOrigin ?? target
+        let travel = target - origin
+        let centre = abs(travel) > 0.001 ? hoverCentre : target
+        let leading = half
+        let trailing = half
+
+        func smoother(_ value: CGFloat) -> CGFloat {
+            let t = min(1, max(0, value))
+            return t * t * t * (t * (t * 6 - 15) + 10)
+        }
+
+        // Draw the exact deformation in the same vocabulary as the notch:
+        // tangent-continuous inverse corners, a rounded end, and a short run
+        // between them. Then spread this profile into the original outline.
+        let reach = hoverDepth
+        let top = centre - leading
+        let bottom = centre + trailing
+        let from = top - half * 0.52
+        let to = bottom + half * 0.52
+        let shoulder = min(reach * 0.42, half * 0.95)
+        let nose = min(reach - shoulder, half * 0.74)
+        let noseAlong = min(half * 0.48, (bottom - top) / 2)
+        let down = CGVector(dx: 0, dy: 1)
+        let left = CGVector(dx: -1, dy: 0)
+        let right = CGVector(dx: 1, dy: 0)
+        var profile = Path()
+        profile.move(to: CGPoint(x: 0, y: from))
+        fluidTurn(&profile, to: CGPoint(x: -shoulder, y: top),
+                  leaving: down, arriving: left, ramp: filletRamp)
+        profile.addLine(to: CGPoint(x: -reach + nose, y: top))
+        fluidTurn(&profile, to: CGPoint(x: -reach, y: top + noseAlong),
+                  leaving: left, arriving: down, ramp: filletRamp)
+        profile.addLine(to: CGPoint(x: -reach, y: bottom - noseAlong))
+        fluidTurn(&profile, to: CGPoint(x: -reach + nose, y: bottom),
+                  leaving: down, arriving: right, ramp: filletRamp)
+        profile.addLine(to: CGPoint(x: -shoulder, y: bottom))
+        fluidTurn(&profile, to: CGPoint(x: 0, y: to),
+                  leaving: right, arriving: down, ramp: filletRamp)
+
+        var samples: [CGPoint] = []
+        var lengths: [CGFloat] = []
+        profile.forEach {
+            let point: CGPoint
+            switch $0 {
+            case .move(to: let p), .line(to: let p): point = p
+            default: return
+            }
+            let distance = samples.last.map { hypot(point.x - $0.x, point.y - $0.y) } ?? 0
+            samples.append(point)
+            lengths.append((lengths.last ?? 0) + distance)
+        }
+        guard let total = lengths.last, total > 0 else { return original }
+
+        func profilePoint(at y: CGFloat) -> CGPoint {
+            guard y > from, y < to else { return CGPoint(x: 0, y: y) }
+            let distance = (y - from) / (to - from) * total
+            var low = 0, high = lengths.count - 1
+            while high - low > 1 {
+                let middle = (low + high) / 2
+                if lengths[middle] < distance { low = middle } else { high = middle }
+            }
+            let portion = (distance - lengths[low]) / max(lengths[high] - lengths[low], 0.0001)
+            let a = samples[low], b = samples[high]
+            return CGPoint(x: a.x + (b.x - a.x) * portion,
+                           y: a.y + (b.y - a.y) * portion)
+        }
+
+        // At either end, extend the existing outer corner and leave the bezel
+        // flare intact. Warping the flare by arc length creates a hooked tail.
+        let wanted = max(0, min(cornerRadius, rect.width / 2))
+        let hidden = max(0, min(bezelHidden, rect.width - wanted))
+        let flare = filletRadius ?? curlRadius
+        let flareDepth = max(0, min(filletDepth ?? flare, rect.width - wanted - hidden))
+        let curl = filletDepth == nil ? flareDepth : min(flare, rect.height / 2)
+        let leadEdge = rect.minY + curl
+        let trailEdge = rect.maxY - curl * trailingFlare
+        let corner = min(wanted, max(0, (trailEdge - leadEdge) / 2))
+        let leadBlend = smoother((leadEdge + half * 0.6 - top) / (half * 0.6))
+        let trailBlend = smoother((bottom - trailEdge + half * 0.6) / (half * 0.6))
+        let flareStartX = max(1, rect.maxX - hidden - flareDepth)
+        let noseIndex = samples.firstIndex { $0.x <= -reach + 0.001 } ?? samples.count - 1
+        let noseDistance = lengths[noseIndex]
+        let noseParameter = from + (to - from) * noseDistance / total
+
+        func endWarp(_ point: CGPoint, leading: Bool) -> CGPoint {
+            let y = leading ? rect.maxY - point.y : point.y
+            let edge = leading ? rect.maxY - leadEdge : trailEdge
+            let start = edge - 2 * half - half * 0.52
+            let cap = edge - corner
+            let x: CGFloat
+            let mappedY: CGFloat
+            if y <= start {
+                return point
+            } else if y >= cap {
+                // The existing rounded corner and flat end widen into the
+                // lobe; the original inverse curve at the bezel is unchanged.
+                let taper = max(0, min(1, (flareStartX - point.x) / max(0.001, flareStartX - corner)))
+                x = point.x - reach * taper
+                mappedY = y
+            } else {
+                let noseEnd = min(cap, edge - 2 * half + noseAlong)
+                let t = min(1, (y - start) / max(0.001, noseEnd - start))
+                let p = profilePoint(at: from + (noseParameter - from) * t)
+                let weight = smoother((rect.maxX - point.x) / (rect.width * 0.68))
+                x = point.x + p.x * weight
+                let targetY = t < 1 ? start + (noseEnd - start) * (p.y - from) / max(0.001, samples[noseIndex].y - from) : y
+                mappedY = y + (targetY - y) * weight
+            }
+            return CGPoint(x: x, y: leading ? rect.maxY - mappedY : mappedY)
+        }
+
+        func warp(_ point: CGPoint) -> CGPoint {
+            let displaced = profilePoint(at: point.y)
+            let weight = smoother((rect.maxX - point.x) / (rect.width * 0.68))
+            var result = CGPoint(x: point.x + displaced.x * weight,
+                                 y: point.y + (displaced.y - point.y) * weight)
+            if leadBlend > 0 {
+                let end = endWarp(point, leading: true)
+                result = CGPoint(x: result.x + (end.x - result.x) * leadBlend,
+                                 y: result.y + (end.y - result.y) * leadBlend)
+            }
+            if trailBlend > 0 {
+                let end = endWarp(point, leading: false)
+                result = CGPoint(x: result.x + (end.x - result.x) * trailBlend,
+                                 y: result.y + (end.y - result.y) * trailBlend)
+            }
+            return result
+        }
+
+        var result = Path()
+        var cursor = CGPoint.zero
+        var first = CGPoint.zero
+        func append(_ destination: CGPoint, controls: [CGPoint] = []) {
+            let origin = cursor
+            let points = [origin] + controls + [destination]
+            let length = zip(points, points.dropFirst()).reduce(CGFloat.zero) {
+                $0 + hypot($1.0.x - $1.1.x, $1.0.y - $1.1.y)
+            }
+            let steps = max(1, Int(ceil(length / 0.75)))
+            for step in 1...steps {
+                let t = CGFloat(step) / CGFloat(steps)
+                let v = 1 - t
+                let point: CGPoint
+                if controls.count == 2 {
+                    point = CGPoint(
+                        x: v*v*v*origin.x + 3*v*v*t*controls[0].x + 3*v*t*t*controls[1].x + t*t*t*destination.x,
+                        y: v*v*v*origin.y + 3*v*v*t*controls[0].y + 3*v*t*t*controls[1].y + t*t*t*destination.y)
+                } else if let c = controls.first {
+                    point = CGPoint(x: v*v*origin.x + 2*v*t*c.x + t*t*destination.x,
+                                    y: v*v*origin.y + 2*v*t*c.y + t*t*destination.y)
+                } else {
+                    point = CGPoint(x: v*origin.x + t*destination.x,
+                                    y: v*origin.y + t*destination.y)
+                }
+                result.addLine(to: warp(point))
+            }
+            cursor = destination
+        }
+        original.forEach { element in
+            switch element {
+            case .move(to: let point):
+                first = point
+                cursor = point
+                result.move(to: warp(point))
+            case .line(to: let point):
+                append(point)
+            case .quadCurve(to: let point, control: let control):
+                append(point, controls: [control])
+            case .curve(to: let point, control1: let first, control2: let second):
+                append(point, controls: [first, second])
+            case .closeSubpath:
+                append(first)
+                result.closeSubpath()
+            }
+        }
+        return result
     }
 }

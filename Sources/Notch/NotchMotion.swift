@@ -48,6 +48,15 @@ enum NotchMotion {
     /// feels crisp on a 10pt pill feels abrupt on a 226pt card.
     static let glide = Animation.spring(response: 0.5, dampingFraction: 0.86)
 
+    /// Travel along the notch has a fixed, monotonic ease. The contour's
+    /// size changes only when it emerges or folds, eliminating elastic wobble.
+    static let compactTravel = Animation.timingCurve(0.25, 0, 0.25, 1, duration: 0.30)
+
+    // The lettering clears as soon as the contour travels and appears once
+    // the new lobe has nearly developed, leaving the outline uninterrupted.
+    static let compactTextReveal = Animation.easeOut(duration: 0.15).delay(0.18)
+    static let compactTextHide = Animation.linear(duration: 0.05)
+
     /// Contents changing inside something that is already moving. Short, and an
     /// ease rather than a spring — a spring on a crossfade has nothing to
     /// overshoot and just arrives late.

@@ -13,3 +13,20 @@ xcuserdata/
 .forgeguard/
 .playwright-mcp/
 /plans/
+
+
+# Local credentials, machine-specific configuration and application data
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.secrets/

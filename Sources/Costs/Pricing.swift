@@ -20,6 +20,16 @@ final class PriceTable: ObservableObject {
     @Published var prices: [ModelPrice] { didSet { save() } }
     @Published var rate: Double { didSet { save() } }          // 1 USD = `rate` in the Mac's currency; 0 = not known yet
     var rateKnown: Bool { rate > 0 }
+    @Published private(set) var usdRates: [String: Double] = ["USD": 1] {
+        didSet { save() }
+    }
+
+    func dollars(_ amount: Double, currency: String) -> Double? {
+        let code = currency.uppercased()
+        if code == "USD" { return amount }
+        let exchangeRate = usdRates[code] ?? (code == self.currency ? rate : 0)
+        return exchangeRate > 0 ? amount / exchangeRate : nil
+    }
     @Published var pricesUpdatedAt: Date? { didSet { save() } }
     @Published var rateUpdatedAt: Date? { didSet { save() } }
     @Published var lastError: String?
@@ -62,6 +72,10 @@ final class PriceTable: ObservableObject {
                 if !decoded.isEmpty { prices = decoded }
             }
             if let r = root["rate"] as? Double { rate = r }
+            if let rates = root["usdRates"] as? [String: Double] {
+                usdRates = rates.filter { $0.value.isFinite && $0.value > 0 }
+                usdRates["USD"] = 1
+            }
             if let t = root["pricesUpdatedAt"] as? Double { pricesUpdatedAt = Date(timeIntervalSince1970: t) }
             if let t = root["rateUpdatedAt"] as? Double { rateUpdatedAt = Date(timeIntervalSince1970: t) }
         }
@@ -80,12 +94,15 @@ final class PriceTable: ObservableObject {
     func refreshIfDue(force: Bool = false) {
         let day: TimeInterval = 24 * 3600
         let needPrices = force || (pricesUpdatedAt.map { Date().timeIntervalSince($0) > day } ?? true)
-        let needRate = force || (rateUpdatedAt.map { Date().timeIntervalSince($0) > day } ?? true)
+        let compactNeedsRates = UserDefaults.standard.bool(forKey: "compactAIHover") && usdRates.count <= 1
+        let needRate = force || compactNeedsRates || (rateUpdatedAt.map { Date().timeIntervalSince($0) > day } ?? true)
         guard needPrices || needRate else { return }
         let currency = self.currency
+        let needsForeignRates = UserDefaults.standard.bool(forKey: "compactAIHover")
         Task.detached(priority: .utility) {
             var newPrices: [ModelPrice]?
             var newRate: Double?
+            var newRates: [String: Double]?
             var failure: String?
             if needPrices {
                 do {
@@ -94,17 +111,24 @@ final class PriceTable: ObservableObject {
                 } catch { failure = "OpenRouter: \(error.localizedDescription)" }
             }
             if needRate {
-                if currency == "USD" { newRate = 1 } else {
+                if currency == "USD" && !needsForeignRates { newRate = 1 } else {
                     do {
                         let (data, _) = try await URLSession.shared.data(from: Self.fxURL)
                         if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                           let rates = root["rates"] as? [String: Any], let r = rates[currency] as? Double { newRate = r }
+                           let rates = root["rates"] as? [String: Double] {
+                            newRates = rates.filter { $0.value.isFinite && $0.value > 0 }
+                            newRate = currency == "USD" ? 1 : rates[currency]
+                        }
                     } catch { failure = "FX: \(error.localizedDescription)" }
                 }
             }
-            let p = newPrices, r = newRate, e = failure
+            let p = newPrices, r = newRate, rates = newRates, e = failure
             await MainActor.run {
                 if let p, !p.isEmpty { self.merge(p); self.pricesUpdatedAt = Date() }
+                if let rates, !rates.isEmpty {
+                    self.usdRates = rates
+                    self.usdRates["USD"] = 1
+                }
                 if let r { self.rate = r; self.rateUpdatedAt = Date() }
                 self.lastError = e
             }
@@ -140,6 +164,7 @@ final class PriceTable: ObservableObject {
         guard !loading else { return }
         var root: [String: Any] = [
             "rate": rate,
+            "usdRates": usdRates,
             "prices": prices.map { ["model": $0.model, "input": $0.input, "output": $0.output,
                                     "cacheRead": $0.cacheRead, "cacheWrite": $0.cacheWrite] },
         ]
@@ -187,6 +212,17 @@ enum MoneyFormat {
         f.locale = L10n.locale
         return f.string(from: NSNumber(value: amount)) ?? String(format: "%.2f %@", amount, currency)
     }
+    /// Compact figures always use the US dollar symbol.
+    static func usd(_ amount: Double) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.numberStyle = .currency
+        formatter.currencyCode = "USD"
+        formatter.minimumFractionDigits = amount < 10 ? 2 : 0
+        formatter.maximumFractionDigits = amount < 10 ? 2 : 0
+        return formatter.string(from: NSNumber(value: amount)) ?? "—"
+    }
+
     static func tokens(_ n: Int) -> String {
         if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
         if n >= 1_000 { return String(format: "%.0fk", Double(n) / 1_000) }
