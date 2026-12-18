@@ -841,7 +841,13 @@ struct SideNotchShape: Shape {
 
         func warp(_ point: CGPoint) -> CGPoint {
             let displaced = profilePoint(at: point.y)
-            let weight = smoother((rect.maxX - point.x) / (rect.width * 0.68))
+            let sideWeight = smoother((rect.maxX - point.x) / (rect.width * 0.68))
+            // Keep the leading bezel flare anchored throughout the approach.
+            // Taper the travelling deformation across the adjoining end so
+            // the lobe merges into the existing curve without pulling it in.
+            let leadingInfluence = smoother((leadEdge + corner - point.y) / max(0.001, corner))
+            let leadingAnchor = smoother((flareStartX - point.x) / max(0.001, flareStartX - corner))
+            let weight = sideWeight * (1 - leadingInfluence * (1 - leadingAnchor))
             var result = CGPoint(x: point.x + displaced.x * weight,
                                  y: point.y + (displaced.y - point.y) * weight)
             if leadBlend > 0 {
