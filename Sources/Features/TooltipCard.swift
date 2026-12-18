@@ -1093,9 +1093,9 @@ private struct CodexUsageSection: View {
                         label: L10n.t("Lifetime tokens"))
         ]
         if showsLifetimeWater {
-            result.append(CodexMetric(id: "water", value: WaterQueryCalibration.format(usage.estimatedOnsiteWaterLitres),
-                                      label: L10n.t("Lifetime water"),
-                                      explanation: L10n.t("Estimated onsite water only, based on local root turns per token and OpenAI’s mean 0.97 mL per query (Inference Water and Energy Use, December 2026). Electricity generation and training are excluded.")))
+            result.append(CodexMetric(id: "water", value: WaterQueryCalibration.formatWaterAndEnergy(usage.estimatedOnsiteWaterLitres),
+                                      label: L10n.t("Lifetime water / energy"),
+                                      explanation: L10n.t("Estimated onsite water and total inference electricity, based on local root turns per token and OpenAI’s means of 0.97 mL and 2.9 Wh per query (Inference Water and Energy Use, December 2026). Indirect water and training are excluded.")))
         }
         result += [
             CodexMetric(id: "peak", value: UsageFormat.tokens(summary?.peakDailyTokens),

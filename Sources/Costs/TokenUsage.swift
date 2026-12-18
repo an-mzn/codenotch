@@ -2,11 +2,13 @@ import Foundation
 import SQLite3
 
 /// OpenAI's December 9, 2026 study reports mean direct water consumption of
-/// 0.97 mL per ChatGPT/Codex user query (Table 1). Root-turn identifiers are a
+/// 0.97 mL and mean total inference energy of 2.9 Wh per ChatGPT/Codex user query
+/// (Table 1). Root-turn identifiers are a
 /// local proxy for user interactions, not individual model calls.
 /// https://cdn.openai.com/pdf/inference-energy-and-water-use.pdf#page=11
 struct WaterQueryCalibration: Equatable, Sendable {
     static let meanOnsiteMillilitresPerQuery = 0.97
+    static let meanWattHoursPerQuery = 2.9
 
     let tokens: Int
     let rootTurns: Int
@@ -18,6 +20,21 @@ struct WaterQueryCalibration: Equatable, Sendable {
         let estimatedQueries = Double(lifetimeTokens) * Double(rootTurns) / Double(tokens)
         let litres = estimatedQueries * Self.meanOnsiteMillilitresPerQuery / 1000
         return litres.isFinite ? litres : nil
+    }
+
+    /// Both estimates use the same query count and the study's mean rates.
+    static func formatWaterAndEnergy(_ litres: Double?, locale: Locale = L10n.locale) -> String {
+        guard let litres, litres.isFinite, litres >= 0 else { return "—" }
+        let kilowattHours = litres * meanWattHoursPerQuery / meanOnsiteMillilitresPerQuery
+        guard kilowattHours.isFinite else { return "—" }
+        let wattHours = kilowattHours < 1
+        let value = wattHours ? kilowattHours * 1000 : kilowattHours
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = value < 10 ? 1 : 0
+        let text = formatter.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
+        return "\(format(litres, locale: locale)) / \(text) \(wattHours ? "Wh" : "kWh")"
     }
 
     static func format(_ litres: Double?, locale: Locale = L10n.locale) -> String {
