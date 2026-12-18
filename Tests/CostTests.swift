@@ -62,7 +62,7 @@ final class CostTests: XCTestCase {
         XCTAssertEqual(calibration.rootTurns, 10)
         let litres = try XCTUnwrap(calibration.lifetimeLitres(for: 1_000_000))
         XCTAssertEqual(litres, 0.097, accuracy: 0.00001)
-        XCTAssertEqual(WaterQueryCalibration.format(litres, locale: Locale(identifier: "en_GB")), "≈ 97 mL")
+        XCTAssertEqual(WaterQueryCalibration.format(litres, locale: Locale(identifier: "en_GB")), "97 mL")
         XCTAssertNil(WaterQueryCalibration(tokens: 1000, rootTurns: 2).lifetimeLitres(for: 1_000_000))
         XCTAssertEqual(WaterQueryCalibration.format(nil), "—")
         let base = NotchLayout.cardHeight(windowCount: 2, hasTokenUsage: true)

@@ -29,7 +29,7 @@ struct WaterQueryCalibration: Equatable, Sendable {
         formatter.numberStyle = .decimal
         formatter.maximumFractionDigits = value < 10 ? 1 : 0
         let text = formatter.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
-        return "≈ \(text) \(millilitres ? "mL" : "L")"
+        return "\(text) \(millilitres ? "mL" : "L")"
     }
 }
 

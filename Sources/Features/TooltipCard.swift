@@ -1094,7 +1094,7 @@ private struct CodexUsageSection: View {
         ]
         if showsLifetimeWater {
             result.append(CodexMetric(id: "water", value: WaterQueryCalibration.format(usage.estimatedOnsiteWaterLitres),
-                                      label: L10n.t("Lifetime water (est.)"),
+                                      label: L10n.t("Lifetime water"),
                                       explanation: L10n.t("Estimated onsite water only, based on local root turns per token and OpenAI’s mean 0.97 mL per query (Inference Water and Energy Use, December 2026). Electricity generation and training are excluded.")))
         }
         result += [
