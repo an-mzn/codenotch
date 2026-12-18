@@ -1,14 +1,53 @@
 import Foundation
 import Combine
 
-/// USD per million tokens for a model family (matched by prefix, longest wins).
-struct ModelPrice: Codable, Identifiable, Equatable {
+/// USD per million tokens. OpenAI publishes separate long-context prices
+/// for requests exceeding 272,000 total input tokens.
+struct ModelPrice: Codable, Identifiable, Equatable, Sendable {
+    struct Rates: Codable, Equatable, Sendable {
+        var input: Double
+        var output: Double
+        var cacheRead: Double
+        var cacheWrite: Double
+
+        func cost(input: Int, output: Int, cacheRead: Int, cacheWrite: Int) -> Double {
+            (Double(input) * self.input + Double(output) * self.output
+                + Double(cacheRead) * self.cacheRead + Double(cacheWrite) * self.cacheWrite) / 1_000_000
+        }
+    }
+
     var id: String { model }
     var model: String
     var input: Double
     var output: Double
     var cacheRead: Double
     var cacheWrite: Double
+    var longContext: Rates? = nil
+    var source: String? = nil
+
+    static let officialSource = "openai"
+    static let longContextThreshold = 272_000
+
+    var standard: Rates {
+        Rates(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite)
+    }
+
+    /// CLI logs use dots; some catalogs use hyphens or vendor prefixes.
+    static func key(_ name: String) -> String {
+        name.lowercased().split(separator: "/").last.map(String.init)?
+            .replacingOccurrences(of: ".", with: "-") ?? ""
+    }
+
+    static func matching(_ model: String, in prices: [ModelPrice]) -> ModelPrice? {
+        let name = key(model)
+        if let exact = prices.first(where: { key($0.model) == name }) { return exact }
+        // Dated snapshots can use their named family price. Do not assume a
+        // different model variant shares the price of a generic GPT prefix.
+        let withoutDate = name.replacingOccurrences(of: #"-(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})$"#,
+                                                     with: "", options: .regularExpression)
+        guard withoutDate != name else { return nil }
+        return prices.first { key($0.model) == withoutDate }
+    }
 }
 
 /// Editable price list and exchange rate. Costs are estimates: the CLIs bill
@@ -31,6 +70,7 @@ final class PriceTable: ObservableObject {
         return exchangeRate > 0 ? amount / exchangeRate : nil
     }
     @Published var pricesUpdatedAt: Date? { didSet { save() } }
+    @Published private(set) var officialPricesUpdatedAt: Date? { didSet { save() } }
     @Published var rateUpdatedAt: Date? { didSet { save() } }
     @Published var lastError: String?
 
@@ -42,19 +82,27 @@ final class PriceTable: ObservableObject {
         return base.appendingPathComponent("Codenotch/costs/prices.json")
     }()
 
-    /// Fallback prices from the bundle (Resources/prices-default.json); replaced
-    /// by OpenRouter's list on the first daily refresh.
+    private struct PriceEnvelope: Codable { let prices: [ModelPrice] }
+
+    /// Verified seed rates are available before the first network refresh.
     static let defaults: [ModelPrice] = {
         guard let url = Bundle.main.url(forResource: "prices-default", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let list = root["prices"] as? [[String: Any]] else { return [] }
-        return list.compactMap { d in
-            guard let m = d["model"] as? String else { return nil }
-            return ModelPrice(model: m, input: d["input"] as? Double ?? 0, output: d["output"] as? Double ?? 0,
-                              cacheRead: d["cacheRead"] as? Double ?? 0, cacheWrite: d["cacheWrite"] as? Double ?? 0)
-        }
+              let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode(PriceEnvelope.self, from: data).prices) ?? []
     }()
+
+    /// Merge by canonical identifier, preferring OpenAI's directly published
+    /// rates over third-party listings and older fallback data.
+    nonisolated static func merged(_ existing: [ModelPrice], with incoming: [ModelPrice]) -> [ModelPrice] {
+        var values: [String: ModelPrice] = [:]
+        for price in existing + incoming {
+            let key = ModelPrice.key(price.model)
+            guard !key.isEmpty, price.input > 0 || price.output > 0 else { continue }
+            if values[key]?.source == ModelPrice.officialSource && price.source != ModelPrice.officialSource { continue }
+            values[key] = price
+        }
+        return values.values.sorted { $0.model < $1.model }
+    }
 
     private var loading = true
     private init() {
@@ -63,13 +111,8 @@ final class PriceTable: ObservableObject {
         if Locale.current.currency?.identifier == "USD" { rate = 1 }
         if let data = try? Data(contentsOf: Self.fileURL),
            let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            if let list = root["prices"] as? [[String: Any]] {
-                let decoded = list.compactMap { d -> ModelPrice? in
-                    guard let m = d["model"] as? String else { return nil }
-                    return ModelPrice(model: m, input: d["input"] as? Double ?? 0, output: d["output"] as? Double ?? 0,
-                                      cacheRead: d["cacheRead"] as? Double ?? 0, cacheWrite: d["cacheWrite"] as? Double ?? 0)
-                }
-                if !decoded.isEmpty { prices = decoded }
+            if let cached = try? JSONDecoder().decode(PriceEnvelope.self, from: data).prices {
+                prices = Self.merged(Self.defaults, with: cached)
             }
             if let r = root["rate"] as? Double { rate = r }
             if let rates = root["usdRates"] as? [String: Double] {
@@ -77,6 +120,7 @@ final class PriceTable: ObservableObject {
                 usdRates["USD"] = 1
             }
             if let t = root["pricesUpdatedAt"] as? Double { pricesUpdatedAt = Date(timeIntervalSince1970: t) }
+            if let t = root["officialPricesUpdatedAt"] as? Double { officialPricesUpdatedAt = Date(timeIntervalSince1970: t) }
             if let t = root["rateUpdatedAt"] as? Double { rateUpdatedAt = Date(timeIntervalSince1970: t) }
         }
         loading = false
@@ -88,22 +132,38 @@ final class PriceTable: ObservableObject {
 
     // MARK: Daily refresh from public sources (no keys)
 
+    static let officialModelsURL = URL(string: "https://developers.openai.com/api/docs/pricing.md")!
     static let modelsURL = URL(string: "https://openrouter.ai/api/v1/models")!
     static let fxURL = URL(string: "https://open.er-api.com/v6/latest/USD")!
 
+    private var refreshInFlight = false
+
     func refreshIfDue(force: Bool = false) {
+        guard !refreshInFlight else { return }
         let day: TimeInterval = 24 * 3600
         let needPrices = force || (pricesUpdatedAt.map { Date().timeIntervalSince($0) > day } ?? true)
+        let needOfficial = force || (officialPricesUpdatedAt.map { Date().timeIntervalSince($0) > day } ?? true)
         let compactNeedsRates = UserDefaults.standard.bool(forKey: "compactAIHover") && usdRates.count <= 1
         let needRate = force || compactNeedsRates || (rateUpdatedAt.map { Date().timeIntervalSince($0) > day } ?? true)
-        guard needPrices || needRate else { return }
+        guard needPrices || needOfficial || needRate else { return }
+        refreshInFlight = true
         let currency = self.currency
         let needsForeignRates = UserDefaults.standard.bool(forKey: "compactAIHover")
         Task.detached(priority: .utility) {
             var newPrices: [ModelPrice]?
+            var official: [ModelPrice]?
             var newRate: Double?
             var newRates: [String: Double]?
             var failure: String?
+            if needOfficial {
+                do {
+                    let (data, response) = try await URLSession.shared.data(from: Self.officialModelsURL)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                    let parsed = Self.parseOpenAIStandard(data)
+                    guard !parsed.isEmpty else { throw URLError(.cannotParseResponse) }
+                    official = parsed
+                } catch { failure = "OpenAI pricing: \(error.localizedDescription)" }
+            }
             if needPrices {
                 do {
                     let (data, _) = try await URLSession.shared.data(from: Self.modelsURL)
@@ -122,15 +182,20 @@ final class PriceTable: ObservableObject {
                     } catch { failure = "FX: \(error.localizedDescription)" }
                 }
             }
-            let p = newPrices, r = newRate, rates = newRates, e = failure
+            let p = newPrices, verified = official, r = newRate, rates = newRates, e = failure
             await MainActor.run {
-                if let p, !p.isEmpty { self.merge(p); self.pricesUpdatedAt = Date() }
+                if let p, !p.isEmpty { self.prices = Self.merged(self.prices, with: p); self.pricesUpdatedAt = Date() }
+                if let verified, !verified.isEmpty {
+                    self.prices = Self.merged(self.prices, with: verified)
+                    self.officialPricesUpdatedAt = Date()
+                }
                 if let rates, !rates.isEmpty {
                     self.usdRates = rates
                     self.usdRates["USD"] = 1
                 }
                 if let r { self.rate = r; self.rateUpdatedAt = Date() }
                 self.lastError = e
+                self.refreshInFlight = false
             }
         }
     }
@@ -147,17 +212,46 @@ final class PriceTable: ObservableObject {
                   let pr = m["pricing"] as? [String: Any] else { continue }
             func num(_ k: String) -> Double { Double((pr[k] as? String) ?? "") ?? 0 }
             // "anthropic/claude-fable-5.1" → "claude-fable-5-1" (Claude Code's spelling)
-            let name = id.split(separator: "/").last.map(String.init)!.replacingOccurrences(of: ".", with: "-")
+            let name = id.split(separator: "/").last.map(String.init)!
             out.append(ModelPrice(model: name, input: num("prompt") * 1e6, output: num("completion") * 1e6,
-                                  cacheRead: num("input_cache_read") * 1e6, cacheWrite: num("input_cache_write") * 1e6))
+                                  cacheRead: num("input_cache_read") * 1e6, cacheWrite: num("input_cache_write") * 1e6, source: "openrouter"))
         }
         return out
     }
 
-    private func merge(_ fetched: [ModelPrice]) {
-        var byModel = Dictionary(uniqueKeysWithValues: prices.map { ($0.model, $0) })
-        for p in fetched where p.input > 0 || p.output > 0 { byModel[p.model] = p }
-        prices = byModel.values.sorted { $0.model < $1.model }
+    /// The public Markdown documentation exposes labeled Standard pricing
+    /// tables. Read only those tables, never Fast or Batch pricing rows.
+    nonisolated static func parseOpenAIStandard(_ data: Data) -> [ModelPrice] {
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        var inStandard = false
+        var result: [ModelPrice] = []
+        for line in text.components(separatedBy: .newlines) {
+            if line.hasPrefix("### Standard pricing data") { inStandard = true; continue }
+            if inStandard && line.hasPrefix("### ") { break }
+            guard inStandard, line.hasPrefix("| ") else { continue }
+            let cells = line.split(separator: "|", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard cells.count == 11 || cells.count == 4,
+                  let model = cells[0].components(separatedBy: " ").first,
+                  model.hasPrefix("gpt-") || model.hasPrefix("o1") || model.hasPrefix("o3") || model.hasPrefix("o4") else { continue }
+            func amount(_ index: Int) -> Double? {
+                Double(cells[index].replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: ""))
+            }
+            guard let input = amount(1), let output = amount(2), input.isFinite, output.isFinite,
+                  input >= 0, output >= 0, input > 0 || output > 0 else { continue }
+            let cached = amount(3) ?? input
+            let write = cells.count == 11 ? amount(4) ?? input : input
+            var long: ModelPrice.Rates?
+            if cells.count == 11, let li = amount(6), let lo = amount(7) {
+                long = .init(input: li, output: lo, cacheRead: amount(8) ?? li, cacheWrite: amount(9) ?? li)
+            }
+            result.append(ModelPrice(model: model, input: input, output: output, cacheRead: cached,
+                                     cacheWrite: write, longContext: long, source: ModelPrice.officialSource))
+        }
+        // A changed document layout must not replace the last verified catalog
+        // with an empty or obviously incomplete result.
+        guard result.count >= 3 else { return [] }
+        return result
     }
 
     private func save() {
@@ -165,10 +259,10 @@ final class PriceTable: ObservableObject {
         var root: [String: Any] = [
             "rate": rate,
             "usdRates": usdRates,
-            "prices": prices.map { ["model": $0.model, "input": $0.input, "output": $0.output,
-                                    "cacheRead": $0.cacheRead, "cacheWrite": $0.cacheWrite] },
+            "prices": (try? JSONEncoder().encode(prices)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [],
         ]
         if let t = pricesUpdatedAt { root["pricesUpdatedAt"] = t.timeIntervalSince1970 }
+        if let t = officialPricesUpdatedAt { root["officialPricesUpdatedAt"] = t.timeIntervalSince1970 }
         if let t = rateUpdatedAt { root["rateUpdatedAt"] = t.timeIntervalSince1970 }
         if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
             try? FileManager.default.createDirectory(at: Self.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -177,14 +271,12 @@ final class PriceTable: ObservableObject {
     }
 
     func price(for model: String) -> ModelPrice? {
-        prices.filter { model.hasPrefix($0.model) }.max { $0.model.count < $1.model.count }
+        ModelPrice.matching(model, in: prices)
     }
 
-    /// Cost in USD for one turn's tokens; nil when the model has no price.
     func usd(model: String, input: Int, output: Int, cacheRead: Int, cacheWrite: Int) -> Double? {
-        guard let p = price(for: model) else { return nil }
-        return (Double(input) * p.input + Double(output) * p.output
-                + Double(cacheRead) * p.cacheRead + Double(cacheWrite) * p.cacheWrite) / 1_000_000
+        Pricer(prices: prices, rate: 1).local(model: model, input: input, output: output,
+                                             cacheRead: cacheRead, cacheWrite: cacheWrite)
     }
 
     /// A snapshot usable off the main thread.
@@ -194,12 +286,13 @@ final class PriceTable: ObservableObject {
 struct Pricer: Sendable {
     let prices: [ModelPrice]
     let rate: Double
-    func local(model: String, input: Int, output: Int, cacheRead: Int, cacheWrite: Int) -> Double? {
-        guard let p = prices.filter({ model.hasPrefix($0.model) }).max(by: { $0.model.count < $1.model.count }) else { return nil }
-        guard rate > 0 else { return nil }
-        let usd = (Double(input) * p.input + Double(output) * p.output
-                   + Double(cacheRead) * p.cacheRead + Double(cacheWrite) * p.cacheWrite) / 1_000_000
-        return usd * rate
+
+    func local(model: String, input: Int, output: Int, cacheRead: Int, cacheWrite: Int,
+               longContext: Bool? = nil) -> Double? {
+        guard let price = ModelPrice.matching(model, in: prices), rate > 0 else { return nil }
+        let isLong = longContext ?? (input + cacheRead + cacheWrite > ModelPrice.longContextThreshold)
+        let rates = isLong ? price.longContext ?? price.standard : price.standard
+        return rates.cost(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite) * rate
     }
 }
 

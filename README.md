@@ -31,7 +31,7 @@ Changes in this fork include:
 - Screenshot selection keeps the active hover card open.
 - An integrated quick settings panel with a token-cost summary and access to the original advanced settings.
 
-Costs derived from locally recorded token usage are estimates at API rates. Actual provider-reported balances are used where available.
+Costs derived from locally recorded token usage are estimates at Standard API rates, with model-specific caching and long-context prices. OpenAI’s public pricing catalog is refreshed daily, and the remaining allowance estimate adapts to recent comparable reset cycles. Actual provider-reported monetary balances are used where available. Neither the transcript contents nor account information are sent to the pricing service.
 
 The customised version is built from source. On macOS with Xcode and XcodeGen installed:
 

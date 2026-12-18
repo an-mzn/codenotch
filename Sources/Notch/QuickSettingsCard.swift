@@ -292,13 +292,13 @@ struct QuickSettingsCard: View {
                 .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
             }
-            Text(L10n.t("Costs are USD estimates for each current allowance period."))
+            Text(L10n.t("API-equivalent USD estimates at Standard rates. Left adapts to recent allowance cycles."))
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.55))
         }
         .task(id: accounts.map(\.id)) {
             for account in accounts {
-                CostModels.model(for: account.id)?.requestCompactSpend(for: account.headline)
+                CostModels.model(for: account.id)?.requestCompactSpend(for: account.headline, plan: account.plan)
             }
         }
     }

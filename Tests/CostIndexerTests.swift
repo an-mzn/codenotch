@@ -53,6 +53,52 @@ final class CostIndexerTests: XCTestCase {
         }
     }
 
+    func testCodexReindexesLegacyDuplicatesAndResumesCumulativeCounters() throws {
+        let file = dir.appendingPathComponent("rollout.jsonl")
+        func token(_ stamp: String, total: Int) -> String {
+            """
+            {"timestamp":"\(stamp)","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":10},"total_token_usage":{"input_tokens":\(total),"output_tokens":\(total / 10)}}}}
+            """ + "\n"
+        }
+        let head = """
+        {"type":"session_meta","payload":{"id":"fixture-session","cwd":"/fixture"}}
+        {"type":"turn_context","payload":{"model":"gpt-6.2-sol","cwd":"/fixture"}}
+        """ + "\n"
+        let first = "2026-12-01T10:00:00.000Z"
+        let duplicate = "2026-12-01T10:00:01.000Z"
+        let second = "2026-12-01T10:00:02.000Z"
+        try (head + token(first, total: 100) + token(duplicate, total: 100) + token(second, total: 200))
+            .write(to: file, atomically: false, encoding: .utf8)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let legacy = [first, duplicate, second].map { stamp in
+            let ts = Int(iso.date(from: stamp)!.timeIntervalSince1970)
+            return UsageEvent(ts: ts, sessionId: "fixture-session", dedupeKey: "c:fixture-session:\(ts):100:10",
+                project: "/fixture", cwd: "/fixture", branch: nil, model: "codex",
+                input: 60, output: 10, cacheRead: 40, cacheWrite: 0, ccVersion: nil)
+        }
+        var st = stat()
+        XCTAssertEqual(stat(file.path, &st), 0)
+        store.commit(events: legacy, path: file.path, inode: Int(st.st_ino), size: Int(st.st_size),
+                     offset: Int(st.st_size), mtime: Date().timeIntervalSince1970)
+        XCTAssertEqual(store.stats().events, 3)
+        var indexer: CostIndexer? = try XCTUnwrap(CostIndexer(store: store, root: dir, format: .codex))
+        scan(try XCTUnwrap(indexer))
+        XCTAssertEqual(store.stats().events, 2)
+        XCTAssertEqual(store.fileCursor(file.path)?.formatVersion, 2)
+        indexer = nil
+        try append(token("2026-12-01T10:00:03.000Z", total: 200)
+            + token("2026-12-01T10:00:04.000Z", total: 300), to: file)
+        let resumed = try XCTUnwrap(CostIndexer(store: store, root: dir, format: .codex))
+        scan(resumed)
+        XCTAssertEqual(store.stats().events, 3)
+        let prices = [ModelPrice(model: "gpt-6.2-sol", input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5)]
+        let spend = store.compactSpendBreakdown(from: 0, to: Int(Date().timeIntervalSince1970),
+                                                pricer: Pricer(prices: prices, rate: 1))
+        XCTAssertEqual(spend.coverage, 1)
+        XCTAssertEqual(spend.usd, 0.000672, accuracy: 0.000001)
+    }
+
     // MARK: Reading only what was written (#500 follow-up)
     //
     // Every write to any transcript used to set off a pass over the whole

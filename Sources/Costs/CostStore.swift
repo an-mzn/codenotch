@@ -46,6 +46,22 @@ struct UsageEvent {
     var ccVersion: String?
 }
 
+struct CompactSpendBreakdown: Equatable {
+    var usd: Double = 0
+    var pricedTokens: Int = 0
+    var totalTokens: Int = 0
+
+    var coverage: Double { totalTokens > 0 ? Double(pricedTokens) / Double(totalTokens) : 0 }
+    /// Avoid a seemingly precise total when meaningful usage has no known rate.
+    var reliableSpend: Double? { totalTokens > 0 && coverage >= 0.98 ? usd : nil }
+}
+
+struct HistoricalAllowanceCapacity: Equatable {
+    let usd: Double
+    let fraction: Double
+    let observedAt: Int
+}
+
 /// A row in the "what used it" list.
 struct ProjectCost: Identifiable {
     var project: String
@@ -135,7 +151,8 @@ final class CostStore {
           inode  INTEGER NOT NULL,
           size   INTEGER NOT NULL,
           offset INTEGER NOT NULL,
-          mtime  REAL    NOT NULL
+          mtime  REAL    NOT NULL,
+          format_version INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS usage_event(
           id          INTEGER PRIMARY KEY,
@@ -162,6 +179,17 @@ final class CostStore {
           resets_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS ix_sample_window_ts ON quota_sample(window, ts);
+        CREATE TABLE IF NOT EXISTS compact_allowance_sample(
+          window_id TEXT NOT NULL,
+          duration INTEGER NOT NULL,
+          plan TEXT NOT NULL,
+          reset_at INTEGER NOT NULL,
+          first_seen INTEGER NOT NULL,
+          first_fraction REAL NOT NULL,
+          last_seen INTEGER NOT NULL,
+          last_fraction REAL NOT NULL,
+          PRIMARY KEY(window_id, duration, plan, reset_at)
+        );
         CREATE TABLE IF NOT EXISTS attribution(
           id        INTEGER PRIMARY KEY,
           t0        INTEGER NOT NULL,
@@ -187,6 +215,7 @@ final class CostStore {
         _ = exec(schema)
         // Databases from 0.6.0-dev predate resets_at; a no-op once the column exists.
         exec("ALTER TABLE quota_sample ADD COLUMN resets_at INTEGER;")
+        exec("ALTER TABLE file_cursor ADD COLUMN format_version INTEGER NOT NULL DEFAULT 0;")
         return true
     }
 
@@ -218,17 +247,19 @@ final class CostStore {
         var inode: Int
         var size: Int
         var offset: Int
+        var formatVersion: Int = 0
     }
 
     func fileCursor(_ path: String) -> FileCursor? {
         queue.sync {
-            guard let st = prepare("SELECT inode, size, offset FROM file_cursor WHERE path = ?1") else { return nil }
+            guard let st = prepare("SELECT inode, size, offset, format_version FROM file_cursor WHERE path = ?1") else { return nil }
             defer { sqlite3_finalize(st) }
             bind(st, 1, path)
             guard sqlite3_step(st) == SQLITE_ROW else { return nil }
             return FileCursor(inode: Int(sqlite3_column_int64(st, 0)),
                               size: Int(sqlite3_column_int64(st, 1)),
-                              offset: Int(sqlite3_column_int64(st, 2)))
+                              offset: Int(sqlite3_column_int64(st, 2)),
+                              formatVersion: Int(sqlite3_column_int(st, 3)))
         }
     }
 
@@ -237,13 +268,14 @@ final class CostStore {
     func fileCursors() -> [String: FileCursor] {
         queue.sync {
             var cursors: [String: FileCursor] = [:]
-            guard let st = prepare("SELECT path, inode, size, offset FROM file_cursor") else { return cursors }
+            guard let st = prepare("SELECT path, inode, size, offset, format_version FROM file_cursor") else { return cursors }
             defer { sqlite3_finalize(st) }
             while sqlite3_step(st) == SQLITE_ROW {
                 guard let path = text(st, 0) else { continue }
                 cursors[path] = FileCursor(inode: Int(sqlite3_column_int64(st, 1)),
                                            size: Int(sqlite3_column_int64(st, 2)),
-                                           offset: Int(sqlite3_column_int64(st, 3)))
+                                           offset: Int(sqlite3_column_int64(st, 3)),
+                                           formatVersion: Int(sqlite3_column_int(st, 4)))
             }
             return cursors
         }
@@ -251,9 +283,21 @@ final class CostStore {
 
     /// Writes the events of one file and advances its cursor in a single transaction,
     /// so an interrupted run never leaves the cursor ahead of the stored rows.
-    func commit(events: [UsageEvent], path: String, inode: Int, size: Int, offset: Int, mtime: Double) {
+    func commit(events: [UsageEvent], path: String, inode: Int, size: Int, offset: Int, mtime: Double,
+                formatVersion: Int = 0, removeKeys: Set<String> = []) {
         queue.sync {
-            exec("BEGIN IMMEDIATE;")
+            guard exec("BEGIN IMMEDIATE;") else { return }
+            var committed = false
+            defer { if !committed { exec("ROLLBACK;") } }
+            if !removeKeys.isEmpty {
+                guard let statement = prepare("DELETE FROM usage_event WHERE dedupe_key=?1") else { return }
+                defer { sqlite3_finalize(statement) }
+                for key in removeKeys {
+                    bind(statement, 1, key)
+                    guard sqlite3_step(statement) == SQLITE_DONE else { return }
+                    sqlite3_reset(statement)
+                }
+            }
             let sql = """
             INSERT INTO usage_event
               (dedupe_key, ts, session_id, project, cwd, branch, model, input, output, cache_read, cache_write, cc_version)
@@ -263,9 +307,12 @@ final class CostStore {
               input       = MAX(usage_event.input,       excluded.input),
               output      = MAX(usage_event.output,      excluded.output),
               cache_read  = MAX(usage_event.cache_read,  excluded.cache_read),
-              cache_write = MAX(usage_event.cache_write, excluded.cache_write);
+              cache_write = MAX(usage_event.cache_write, excluded.cache_write),
+              model = CASE WHEN excluded.model != 'codex' THEN excluded.model ELSE usage_event.model END;
             """
-            if let st = prepare(sql) {
+            guard let st = prepare(sql) else { return }
+            do {
+                defer { sqlite3_finalize(st) }
                 for e in events {
                     bind(st, 1, e.dedupeKey)
                     sqlite3_bind_int64(st, 2, Int64(e.ts))
@@ -279,25 +326,28 @@ final class CostStore {
                     sqlite3_bind_int64(st, 10, Int64(e.cacheRead))
                     sqlite3_bind_int64(st, 11, Int64(e.cacheWrite))
                     bind(st, 12, e.ccVersion)
-                    sqlite3_step(st)
+                    guard sqlite3_step(st) == SQLITE_DONE else { return }
                     sqlite3_reset(st)
                 }
-                sqlite3_finalize(st)
             }
-            if let st = prepare("""
-                INSERT INTO file_cursor(path, inode, size, offset, mtime) VALUES(?1,?2,?3,?4,?5)
+            guard let cursor = prepare("""
+                INSERT INTO file_cursor(path, inode, size, offset, mtime, format_version) VALUES(?1,?2,?3,?4,?5,?6)
                 ON CONFLICT(path) DO UPDATE SET inode=excluded.inode, size=excluded.size,
-                                                offset=excluded.offset, mtime=excluded.mtime;
-                """) {
+                                                offset=excluded.offset, mtime=excluded.mtime,
+                                                format_version=excluded.format_version;
+                """) else { return }
+            do {
+                let st = cursor
+                defer { sqlite3_finalize(st) }
                 bind(st, 1, path)
                 sqlite3_bind_int64(st, 2, Int64(inode))
                 sqlite3_bind_int64(st, 3, Int64(size))
                 sqlite3_bind_int64(st, 4, Int64(offset))
                 sqlite3_bind_double(st, 5, mtime)
-                sqlite3_step(st)
-                sqlite3_finalize(st)
+                sqlite3_bind_int(st, 6, Int32(formatVersion))
+                guard sqlite3_step(st) == SQLITE_DONE else { return }
             }
-            exec("COMMIT;")
+            committed = exec("COMMIT;")
         }
     }
 
@@ -791,29 +841,116 @@ extension CostStore {
         return out
     }
 
-    /// Sum only priced turns in the active period. Group by model so a
-    /// month of local transcripts does not require a price lookup per turn.
-    func compactSpend(from: Int, to: Int, pricer: Pricer) -> Double? {
-        guard from <= to else { return nil }
-        var result: Double?
+    /// Price each model and context tier separately. Summing all turns before
+    /// checking context length would incorrectly charge long-context prices
+    /// for every short request in a busy week.
+    func compactSpendBreakdown(from: Int, to: Int, pricer: Pricer) -> CompactSpendBreakdown {
+        guard from <= to else { return CompactSpendBreakdown() }
+        var result = CompactSpendBreakdown()
         queue.sync {
-            let sql = "SELECT model, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write)"
-                + " FROM usage_event WHERE ts >= ?1 AND ts <= ?2 GROUP BY model"
+            let sql = """
+            SELECT model, (input + cache_read + cache_write > ?3) AS long_context,
+                   SUM(input), SUM(output), SUM(cache_read), SUM(cache_write)
+            FROM usage_event WHERE ts >= ?1 AND ts <= ?2 GROUP BY model, long_context
+            """
             guard let statement = prepare(sql) else { return }
             defer { sqlite3_finalize(statement) }
             sqlite3_bind_int64(statement, 1, Int64(from))
             sqlite3_bind_int64(statement, 2, Int64(to))
+            sqlite3_bind_int64(statement, 3, Int64(ModelPrice.longContextThreshold))
             while sqlite3_step(statement) == SQLITE_ROW {
-                guard let amount = pricer.local(
-                    model: text(statement, 0) ?? "",
-                    input: Int(sqlite3_column_int64(statement, 1)),
-                    output: Int(sqlite3_column_int64(statement, 2)),
-                    cacheRead: Int(sqlite3_column_int64(statement, 3)),
-                    cacheWrite: Int(sqlite3_column_int64(statement, 4))) else { continue }
-                result = (result ?? 0) + amount
+                let input = Int(sqlite3_column_int64(statement, 2))
+                let output = Int(sqlite3_column_int64(statement, 3))
+                let cached = Int(sqlite3_column_int64(statement, 4))
+                let write = Int(sqlite3_column_int64(statement, 5))
+                let tokens = input + output + cached + write
+                result.totalTokens += tokens
+                guard let amount = pricer.local(model: text(statement, 0) ?? "",
+                    input: input, output: output, cacheRead: cached, cacheWrite: write,
+                    longContext: sqlite3_column_int(statement, 1) != 0) else { continue }
+                result.usd += amount
+                result.pricedTokens += tokens
             }
         }
         return result
+    }
+
+    func compactSpend(from: Int, to: Int, pricer: Pricer) -> Double? {
+        compactSpendBreakdown(from: from, to: to, pricer: pricer).reliableSpend
+    }
+
+    /// Preserve real window identity, duration and plan, since a provider
+    /// can change a primary window from five hours to a week or month.
+    func recordCompactAllowance(_ period: CompactSpendPeriod, plan: String,
+                                 fraction: Double, at now: Int) {
+        guard fraction.isFinite, fraction > 0, fraction <= 1,
+              now >= period.startsAt, now < period.resetsAt else { return }
+        queue.sync {
+            var reset = period.resetsAt
+            if let st = prepare("""
+                SELECT reset_at FROM compact_allowance_sample
+                WHERE window_id=?1 AND duration=?2 AND plan=?3 AND ABS(reset_at-?4)<=?5
+                ORDER BY ABS(reset_at-?4) LIMIT 1
+                """) {
+                bind(st, 1, period.windowID)
+                sqlite3_bind_int64(st, 2, Int64(period.durationSeconds))
+                bind(st, 3, plan)
+                sqlite3_bind_int64(st, 4, Int64(reset))
+                sqlite3_bind_int64(st, 5, Int64(Self.resetJitter))
+                if sqlite3_step(st) == SQLITE_ROW { reset = Int(sqlite3_column_int64(st, 0)) }
+                sqlite3_finalize(st)
+            }
+            guard let st = prepare("""
+                INSERT INTO compact_allowance_sample
+                (window_id,duration,plan,reset_at,first_seen,first_fraction,last_seen,last_fraction)
+                VALUES (?1,?2,?3,?4,?5,?6,?5,?6)
+                ON CONFLICT(window_id,duration,plan,reset_at) DO UPDATE SET
+                  last_seen=excluded.last_seen, last_fraction=excluded.last_fraction
+                WHERE excluded.last_seen >= compact_allowance_sample.last_seen
+                """) else { return }
+            defer { sqlite3_finalize(st) }
+            bind(st, 1, period.windowID)
+            sqlite3_bind_int64(st, 2, Int64(period.durationSeconds))
+            bind(st, 3, plan)
+            sqlite3_bind_int64(st, 4, Int64(reset))
+            sqlite3_bind_int64(st, 5, Int64(now))
+            sqlite3_bind_double(st, 6, fraction)
+            sqlite3_step(st)
+        }
+    }
+
+    /// Reprice recent comparable cycles at today's rates. A partially
+    /// observed or exhausted cycle is not a reliable capacity calibration.
+    func compactHistoricalCapacities(for period: CompactSpendPeriod, plan: String,
+                                     now: Int, pricer: Pricer) -> [HistoricalAllowanceCapacity] {
+        var samples: [(reset: Int, first: Int, firstFraction: Double, last: Int, fraction: Double)] = []
+        queue.sync {
+            guard let st = prepare("""
+                SELECT reset_at,first_seen,first_fraction,last_seen,last_fraction
+                FROM compact_allowance_sample
+                WHERE window_id=?1 AND duration=?2 AND plan=?3 AND reset_at<=?4
+                  AND reset_at>=?5 AND last_fraction>=0.20 AND last_fraction<0.99
+                ORDER BY reset_at DESC LIMIT 12
+                """) else { return }
+            defer { sqlite3_finalize(st) }
+            bind(st, 1, period.windowID)
+            sqlite3_bind_int64(st, 2, Int64(period.durationSeconds))
+            bind(st, 3, plan)
+            sqlite3_bind_int64(st, 4, Int64(min(period.startsAt + Self.resetJitter, now)))
+            sqlite3_bind_int64(st, 5, Int64(now - 56 * 86_400))
+            while sqlite3_step(st) == SQLITE_ROW {
+                samples.append((Int(sqlite3_column_int64(st, 0)), Int(sqlite3_column_int64(st, 1)),
+                                sqlite3_column_double(st, 2), Int(sqlite3_column_int64(st, 3)),
+                                sqlite3_column_double(st, 4)))
+            }
+        }
+        return samples.compactMap { sample in
+            let start = sample.reset - period.durationSeconds
+            guard sample.firstFraction <= 0.05 || (sample.first - start <= period.durationSeconds / 5 && sample.firstFraction <= 0.15),
+                  sample.last >= start, let spend = compactSpend(from: start, to: min(sample.last, sample.reset - 1), pricer: pricer),
+                  spend > 0 else { return nil }
+            return HistoricalAllowanceCapacity(usd: spend / sample.fraction, fraction: sample.fraction, observedAt: sample.last)
+        }
     }
 
     /// Share of the weekly limit attributed to each project, summed over the

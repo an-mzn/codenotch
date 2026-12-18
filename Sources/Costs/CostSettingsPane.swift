@@ -32,6 +32,11 @@ struct CostSettingsPane: View {
                 LabeledContent(L10n.t("Per-token prices")) {
                     Text(L10n.t("\(prices.prices.count) models")).foregroundStyle(.secondary)
                 }
+                LabeledContent(L10n.t("OpenAI prices")) {
+                    Text(prices.officialPricesUpdatedAt.map { $0.formatted(date: .abbreviated, time: .shortened) }
+                         ?? L10n.t("Bundled rates"))
+                        .foregroundStyle(.secondary)
+                }
                 LabeledContent(L10n.t("Plan catalog")) {
                     HStack(spacing: 8) {
                         Text(L10n.t("\(catalog.plans.count) plans")).foregroundStyle(.secondary)
@@ -39,7 +44,7 @@ struct CostSettingsPane: View {
                     }
                 }
                 Button(L10n.t("Refresh now")) { prices.refreshIfDue(force: true); catalog.refreshIfDue(force: true) }
-                Text(L10n.t("Exchange rates and per-token API prices refresh daily, no account needed. Subscription list prices come from the bundled catalog and editable plans.json. Currency conversions are estimates; billing amounts are set by the provider."))
+                Text(L10n.t("Exchange rates and API prices refresh daily from public sources, including OpenAI’s official pricing. Subscription list prices come from the bundled catalog and editable plans.json. Currency conversions are estimates; billing amounts are set by the provider."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

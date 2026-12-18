@@ -225,10 +225,11 @@ final class CursorGeometryTests: XCTestCase {
     }
 
     func testCompactDollarAllowanceAndWidth() throws {
-        XCTAssertEqual(try XCTUnwrap(CompactAIHoverCard.remainingUSD(spent: 1_200, usedFraction: 0.4)),
+        let spend = CompactSpendBreakdown(usd: 1_200, pricedTokens: 100, totalTokens: 100)
+        XCTAssertEqual(try XCTUnwrap(CompactAllowanceEstimate.calculate(spend: spend, fraction: 0.4, history: [], now: 0).remainingUSD),
                        1_800, accuracy: 0.01)
-        XCTAssertNil(CompactAIHoverCard.remainingUSD(spent: 0, usedFraction: 0))
-        XCTAssertEqual(CompactAIHoverCard.remainingUSD(spent: 100, usedFraction: 1), 0)
+        XCTAssertNil(CompactAllowanceEstimate.calculate(spend: .init(), fraction: 0, history: [], now: 0).remainingUSD)
+        XCTAssertEqual(CompactAllowanceEstimate.calculate(spend: spend, fraction: 1, history: [], now: 0).remainingUSD, 0)
         let snapshot = ProviderSnapshot(id: "fixture", displayName: "Large balance", glyph: .openai,
                                         fidelity: .official, status: .ok, windows: [
             LimitWindow(id: "weekly", label: "Weekly limit", usedFraction: 0.4,
@@ -475,6 +476,8 @@ final class CursorGeometryTests: XCTestCase {
         let controller = NotchWindowController()
         controller.model.snapshots = model().snapshots
         controller.foldsForFullScreen = false
+        controller.mouseButtonHeld = { false }
+        controller.screenshotIsActive = { false }
         controller.show()
         let frame = try XCTUnwrap(controller.panelFrameForTesting)
         XCTAssertFalse(controller.model.isExpanded)
@@ -593,6 +596,9 @@ final class CursorGeometryTests: XCTestCase {
 
     func testQuickSettingsClearsTextBeforeRetractingAndRevealingRings() async throws {
         let (controller, _) = try foldedController()
+        // This test drives the phase transitions itself; outside clicks on
+        // the developer's desktop must not close the fixture panel.
+        controller.stop()
         defer { controller.stop() }
         let suite = "quick-settings-motion-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -885,6 +891,9 @@ final class CursorGeometryTests: XCTestCase {
         defer { controller.stop() }
         let frame = try XCTUnwrap(controller.panelFrameForTesting)
         controller.cursorMoved(at: CGPoint(x: frame.width + 300, y: frame.height + 300))
+        // Establish the folded, click-through precondition independently of
+        // the actual pointer position on the developer's desktop.
+        controller.panelContentViewForTesting?.window?.ignoresMouseEvents = true
         let before = controller.model.wingEvaluationCount
         controller.cursorMoved(at: CGPoint(x: frame.width + 400, y: frame.height + 400))
         controller.cursorMoved(at: CGPoint(x: -400, y: -400))

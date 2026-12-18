@@ -46,6 +46,98 @@ final class CostTests: XCTestCase {
         XCTAssertEqual(api.cost(at: 10, weight: 1, model: "claude-opus-5", input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0) ?? 0, 150, accuracy: 0.01)
     }
 
+    func testOfficialModelPricingTakesPriorityAndMatchesDottedNames() throws {
+        let document = """
+        ### Standard pricing data
+        | Model | Short input | Short output | Cached | Write | Write 12h | Long input | Long output | Long cached | Long write | Long write 12h |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | gpt-6.2-sol | $2 | $10 | $0.10 | $2.50 | $5 | $4 | $15 | $0.20 | $5 | $10 |
+        | gpt-6.1-terra | $1 | $5 | $0.05 | $1.25 | $2.50 | $2 | $7.50 | $0.10 | $2.50 | $5 |
+        | gpt-6-luna | $0.10 | $0.50 | $0.01 | $0.125 | $0.25 | $0.20 | $0.75 | $0.02 | $0.25 | $0.50 |
+        ### Fast pricing data
+        | gpt-6.2-sol | $4 | $20 | $0.20 | $5 | $10 | $8 | $30 | $0.40 | $10 | $20 |
+        """
+        let official = PriceTable.parseOpenAIStandard(Data(document.utf8))
+        XCTAssertEqual(official.count, 3)
+        let router = ModelPrice(model: "gpt-6-2-sol", input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5, source: "openrouter")
+        let generic = ModelPrice(model: "gpt-6", input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5)
+        let prices = PriceTable.merged(official, with: [router, generic])
+        let price = try XCTUnwrap(ModelPrice.matching("gpt-6.2-sol", in: prices))
+        XCTAssertEqual(price.input, 2)
+        XCTAssertEqual(price.cacheRead, 0.1)
+        XCTAssertEqual(price.longContext?.output, 15)
+        XCTAssertEqual(ModelPrice.matching("gpt-6.2-sol-2026-12-01", in: prices), price)
+        XCTAssertNil(ModelPrice.matching("gpt-6.9-unknown", in: prices))
+    }
+
+    func testCompactSpendPricesEachRequestContextAndReportsCoverage() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try XCTUnwrap(CostStore(url: folder.appendingPathComponent("events.sqlite")))
+        let price = ModelPrice(model: "gpt-6.2-sol", input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5,
+                               longContext: .init(input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5))
+        let pricer = Pricer(prices: [price], rate: 1)
+        let events = [150_000, 150_000, 300_000].enumerated().map { index, input in
+            UsageEvent(ts: index + 1, sessionId: "s", dedupeKey: "r:\(index)", project: "/fixture", cwd: "/fixture",
+                       branch: nil, model: "gpt-6.2-sol", input: input, output: 1_000,
+                       cacheRead: 10_000, cacheWrite: 0, ccVersion: nil)
+        }
+        store.commit(events: events, path: "/fixture/session.jsonl", inode: 1, size: 1, offset: 1, mtime: 0)
+        let result = store.compactSpendBreakdown(from: 0, to: 5, pricer: pricer)
+        XCTAssertEqual(result.coverage, 1)
+        XCTAssertEqual(try XCTUnwrap(result.reliableSpend), 1.839, accuracy: 0.001)
+        var unpriced = events[0]
+        unpriced.dedupeKey = "unpriced"
+        unpriced.model = "gpt-6.9-unknown"
+        store.commit(events: [unpriced], path: "/fixture/other.jsonl", inode: 2, size: 1, offset: 1, mtime: 0)
+        XCTAssertNil(store.compactSpendBreakdown(from: 0, to: 5, pricer: pricer).reliableSpend)
+    }
+
+    func testRollingAllowanceLearnsComparableCompletedCycles() throws {
+        let now = 5_000_000
+        let week = 7 * 86_400
+        let currentStart = now - 2 * 86_400
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try XCTUnwrap(CostStore(url: folder.appendingPathComponent("history.sqlite")))
+        func period(start: Int) throws -> CompactSpendPeriod {
+            try XCTUnwrap(CompactSpendPeriod(
+                window: LimitWindow(id: "weekly", label: "Weekly", usedFraction: 0.6,
+                    resetsAt: Date(timeIntervalSince1970: Double(start + week)), duration: Double(week)),
+                now: Date(timeIntervalSince1970: Double(start + 10))))
+        }
+        let p = try period(start: currentStart - week)
+        let earlier = try period(start: currentStart - 2 * week)
+        for historical in [p, earlier] {
+            store.recordCompactAllowance(historical, plan: "prolite", fraction: 0.02, at: historical.startsAt + 60)
+            store.recordCompactAllowance(historical, plan: "prolite", fraction: 0.60, at: historical.resetsAt - 60)
+        }
+        store.recordCompactAllowance(p, plan: "pro", fraction: 0.70, at: p.resetsAt - 60)
+        let events = [p, earlier].enumerated().map { index, historical in
+            UsageEvent(ts: historical.startsAt + 120, sessionId: "s", dedupeKey: "history-\(index)",
+                       project: "/fixture", cwd: "/fixture", branch: nil, model: "test-model",
+                       input: 600_000_000, output: 0, cacheRead: 0, cacheWrite: 0, ccVersion: nil)
+        }
+        store.commit(events: events, path: "/fixture/history.jsonl", inode: 1, size: 1, offset: 1, mtime: 0)
+        let pricer = Pricer(prices: [.init(model: "test-model", input: 1, output: 0, cacheRead: 0, cacheWrite: 0)], rate: 1)
+        let active = try period(start: currentStart)
+        let history = store.compactHistoricalCapacities(for: active, plan: "prolite", now: now, pricer: pricer)
+        XCTAssertEqual(history.count, 2)
+        XCTAssertTrue(history.allSatisfy { abs($0.usd - 1000) < 0.01 })
+        let fresh = CompactAllowanceEstimate.calculate(spend: .init(), fraction: 0, history: history, now: now)
+        XCTAssertEqual(fresh.spentUSD, 0)
+        XCTAssertEqual(fresh.remainingUSD, 1000)
+        let early = CompactAllowanceEstimate.calculate(spend: .init(usd: 150, pricedTokens: 100, totalTokens: 100),
+                                                      fraction: 0.1, history: history, now: now)
+        XCTAssertEqual(early.spentUSD, 150)
+        XCTAssertGreaterThan(try XCTUnwrap(early.remainingUSD), 900)
+        XCTAssertLessThan(try XCTUnwrap(early.remainingUSD), 1350)
+        let late = CompactAllowanceEstimate.calculate(spend: .init(usd: 480, pricedTokens: 100, totalTokens: 100),
+                                                     fraction: 0.8, history: history, now: now)
+        XCTAssertEqual(try XCTUnwrap(late.remainingUSD), 120, accuracy: 0.001)
+        XCTAssertEqual(CompactAllowanceEstimate.calculate(spend: .init(), fraction: 1, history: history, now: now).remainingUSD, 0)
+    }
+
     func testMonthlyPriceAcceptsCurrencySymbolsAndPreservesPence() {
         let uk = Locale(identifier: "en_GB")
         XCTAssertEqual(MoneyFormat.parseMonthly("£89", currency: "GBP", locale: uk), 89)

@@ -50,7 +50,7 @@ struct CompactAIHoverCard: View {
         .foregroundStyle(.white)
         .modifier(CompactHoverBackground(edge: edge, enabled: drawsBackground))
         .task(id: CompactSpendPeriod(window: snapshot.headline)) {
-            cost?.requestCompactSpend(for: snapshot.headline)
+            cost?.requestCompactSpend(for: snapshot.headline, plan: snapshot.plan)
             if snapshot.headline?.money != nil { prices.refreshIfDue() }
         }
     }
@@ -66,14 +66,6 @@ struct CompactAIHoverCard: View {
                  (reading.label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .light)]).width)) + 2
     }
 
-    static func remainingUSD(spent: Double?, usedFraction: Double?) -> Double? {
-        guard let fraction = usedFraction, fraction.isFinite else { return nil }
-        if fraction >= 1 { return 0 }
-        guard fraction > 0, let spent, spent.isFinite, spent > 0 else { return nil }
-        let remaining = spent * (1 - fraction) / fraction
-        return remaining.isFinite ? remaining : nil
-    }
-
     static func dollarValues(for snapshot: ProviderSnapshot) -> (spent: String, left: String) {
         let amounts = dollarAmounts(for: snapshot)
         return (amounts.spent.map(MoneyFormat.usd) ?? "—", amounts.left.map(MoneyFormat.usd) ?? "—")
@@ -87,10 +79,10 @@ struct CompactAIHoverCard: View {
         }
         let period = CompactSpendPeriod(window: snapshot.headline)
         let cost = CostModels.model(for: snapshot.id)
-        let priced = period != nil && cost?.compactSpendPeriod == period ? cost?.compactSpendUSD : nil
+        let estimate = period != nil && cost?.compactSpendPeriod == period ? cost?.compactEstimate : nil
         let fraction = snapshot.headline?.usedFraction
-        let amount = priced ?? (period != nil && fraction == 0 ? 0 : nil)
-        return (amount, remainingUSD(spent: amount, usedFraction: fraction))
+        return (estimate?.spentUSD ?? (period != nil && estimate == nil && fraction == 0 ? 0 : nil),
+                estimate?.remainingUSD ?? (fraction == 1 ? 0 : nil))
     }
 
     private static func readings(for snapshot: ProviderSnapshot) -> [Reading] {

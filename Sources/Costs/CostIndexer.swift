@@ -24,7 +24,16 @@ final class CostIndexer {
     private let format: Format
     /// Codex rollouts carry session id, cwd and model in earlier lines than the
     /// token counts; remember them per file across incremental reads.
-    private var codexContext: [String: (sessionId: String, cwd: String, model: String)] = [:]
+    private struct CodexContext {
+        var sessionId = ""
+        var cwd = ""
+        var model = ""
+        var totals: [Int]?
+        var lastKey: String?
+    }
+    private static let codexFormatVersion = 2
+    private var codexContext: [String: CodexContext] = [:]
+    private var codexCleanupKeys: Set<String> = []
     private let queue = DispatchQueue(label: "com.vinz.codenotch.costs.indexer", qos: .utility)
     private var stream: FSEventStreamRef?
     private var gitRootCache: [String: String] = [:]
@@ -171,8 +180,11 @@ final class CostIndexer {
 
         var offset = 0
         if let cursor {
-            if cursor.inode != inode || size < cursor.offset {
-                offset = 0                          // rotated or truncated: re-read
+            let recent = mtime > Date().timeIntervalSince1970 - 56 * 86_400
+            if cursor.inode != inode || size < cursor.offset ||
+               (format == .codex && cursor.formatVersion < Self.codexFormatVersion && recent) {
+                offset = 0                          // rotated, truncated or recent legacy Codex index
+                codexContext.removeValue(forKey: path)
             } else if size == cursor.offset {
                 return false                        // nothing appended
             } else {
@@ -189,7 +201,11 @@ final class CostIndexer {
         // The directory name encodes the folder the session was started in, which
         // is a better project key than a deep cwd when the git root is gone.
         let folder = format == .claude ? url.deletingLastPathComponent().lastPathComponent : ""
-        if format == .codex, offset > 0, codexContext[path] == nil { primeCodexContext(url) }
+        if format == .codex {
+            codexCleanupKeys.removeAll(keepingCapacity: true)
+            if offset == 0 { codexContext.removeValue(forKey: path) }
+            else if codexContext[path] == nil { primeCodexContext(url, before: offset) }
+        }
         var events: [UsageEvent] = []
         var malformed = 0
         var consumed = 0
@@ -215,9 +231,11 @@ final class CostIndexer {
 
         guard consumed > 0 else { return false }   // no complete line yet
         store.commit(events: events, path: path, inode: inode, size: size,
-                     offset: offset + consumed, mtime: mtime)
+                     offset: offset + consumed, mtime: mtime,
+                     formatVersion: format == .codex ? Self.codexFormatVersion : 0,
+                     removeKeys: format == .codex ? codexCleanupKeys : [])
         store.recordParseErrors(path: path, count: malformed, reason: "malformed line")
-        return !events.isEmpty
+        return !events.isEmpty || (format == .codex && !codexCleanupKeys.isEmpty)
     }
 
     // MARK: Parsing
@@ -301,73 +319,124 @@ final class CostIndexer {
 
     private static let codexMarkers: [[UInt8]] = [Array("token_count".utf8), Array("session_meta".utf8), Array("turn_context".utf8)]
 
-    /// When resuming mid-file, read the head line for the session id and cwd.
-    private func primeCodexContext(_ url: URL) {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return }
-        defer { try? fh.close() }
-        let head = fh.readData(ofLength: 64 * 1024)
+    /// Recover the last model and cumulative token counter when resuming an
+    /// existing rollout. The head carries identity; read backward in bounded
+    /// chunks until the recent structured context and usage records are found.
+    private func primeCodexContext(_ url: URL, before offset: Int) {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        var context = CodexContext()
+        let head = handle.readData(ofLength: 64 * 1024)
         for line in head.split(separator: 0x0A) {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { continue }
-            if obj["type"] as? String == "session_meta", let p = obj["payload"] as? [String: Any] {
-                codexContext[url.path] = (p["id"] as? String ?? p["session_id"] as? String ?? url.deletingPathExtension().lastPathComponent,
-                                          p["cwd"] as? String ?? "", "")
-                return
-            }
+            guard let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  record["type"] as? String == "session_meta",
+                  let payload = record["payload"] as? [String: Any] else { continue }
+            context.sessionId = payload["id"] as? String ?? payload["session_id"] as? String ?? url.deletingPathExtension().lastPathComponent
+            context.cwd = payload["cwd"] as? String ?? ""
+            context.model = payload["model"] as? String ?? ""
+            break
         }
+        var end = offset
+        var foundModel = false
+        var foundTotals = false
+        while end > 0 && (!foundModel || !foundTotals) {
+            let start = max(0, end - 1024 * 1024)
+            do { try handle.seek(toOffset: UInt64(start)) } catch { break }
+            let chunk = handle.readData(ofLength: end - start)
+            for line in chunk.split(separator: 0x0A).reversed() {
+                let relevant = line.withUnsafeBytes { raw in
+                    let buffer = raw.bindMemory(to: UInt8.self)
+                    return Self.codexMarkers.contains { Self.contains(buffer, $0) }
+                }
+                guard relevant, let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                      let payload = record["payload"] as? [String: Any] else { continue }
+                if !foundModel, record["type"] as? String == "turn_context" || payload["type"] as? String == "turn_context" {
+                    if let model = payload["model"] as? String, !model.isEmpty {
+                        context.model = model
+                        context.cwd = payload["cwd"] as? String ?? context.cwd
+                        foundModel = true
+                    }
+                }
+                if !foundTotals, payload["type"] as? String == "token_count",
+                   let info = payload["info"] as? [String: Any],
+                   let total = totals(info["total_token_usage"]) {
+                    context.totals = total
+                    foundTotals = true
+                }
+                if foundModel && foundTotals { break }
+            }
+            if start == 0 { break }
+            // Overlap a few bytes so a small metadata line crossing a chunk
+            // boundary is never lost. The next chunk must still move backward.
+            end = min(end - 1, start + 16_384)
+        }
+        codexContext[url.path] = context
     }
 
-    private static let modelMarker = Array("\"model\":\"".utf8)
-    private static let modelRegex = try! NSRegularExpression(pattern: "\"model\":\"([^\"]+)\"")
+    private func totals(_ value: Any?) -> [Int]? {
+        guard let record = value as? [String: Any],
+              let input = int(record["input_tokens"]), let output = int(record["output_tokens"]) else { return nil }
+        return [input, output, int(record["cached_input_tokens"]) ?? 0,
+                int(record["cache_write_input_tokens"]) ?? 0, int(record["reasoning_output_tokens"]) ?? 0]
+    }
 
     private func parseCodex(_ line: UnsafeBufferPointer<UInt8>, path: String) -> ParseResult {
-        // The model name travels in several record kinds (turn context, task
-        // start, item events); any line naming one updates the file's context.
-        if Self.contains(line, Self.modelMarker) {
-            let text = String(decoding: line, as: UTF8.self)
-            if let m = Self.modelRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-               let r = Range(m.range(at: 1), in: text) {
-                var ctx = codexContext[path] ?? ("", "", "")
-                ctx.model = String(text[r])
-                codexContext[path] = ctx
-            }
-        }
         guard Self.codexMarkers.contains(where: { Self.contains(line, $0) }) else { return .skip }
         guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
               let payload = obj["payload"] as? [String: Any] else { return .malformed }
         let type = obj["type"] as? String ?? ""
+        var context = codexContext[path] ?? CodexContext()
         if type == "session_meta" {
-            codexContext[path] = (payload["id"] as? String ?? payload["session_id"] as? String
-                                    ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent,
-                                  payload["cwd"] as? String ?? "", codexContext[path]?.model ?? "")
+            context.sessionId = payload["id"] as? String ?? payload["session_id"] as? String
+                ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            context.cwd = payload["cwd"] as? String ?? ""
+            context.model = payload["model"] as? String ?? context.model
+            codexContext[path] = context
             return .skip
         }
-        if payload["type"] as? String == "turn_context" {
-            var ctx = codexContext[path] ?? ("", "", "")
-            if let c = payload["cwd"] as? String, !c.isEmpty { ctx.cwd = c }
-            if let m = payload["model"] as? String, !m.isEmpty { ctx.model = m }
-            codexContext[path] = ctx
+        // Only structured model metadata is authoritative; arbitrary tool
+        // output or user text containing a "model" field is not.
+        if type == "turn_context" || payload["type"] as? String == "turn_context" {
+            if let cwd = payload["cwd"] as? String, !cwd.isEmpty { context.cwd = cwd }
+            if let model = payload["model"] as? String, !model.isEmpty { context.model = model }
+            codexContext[path] = context
             return .skip
         }
-        guard payload["type"] as? String == "token_count" else { return .skip }
-        guard let info = payload["info"] as? [String: Any],
-              let last = info["last_token_usage"] as? [String: Any] else { return .skip }   // rate-limit-only ticks
+        guard payload["type"] as? String == "token_count",
+              let info = payload["info"] as? [String: Any],
+              let last = info["last_token_usage"] as? [String: Any] else { return .skip }
         guard let stamp = obj["timestamp"] as? String,
               let date = isoWithMillis.date(from: stamp) ?? isoPlain.date(from: stamp),
-              let inputAll = int(last["input_tokens"]), let output = int(last["output_tokens"]) else { return .malformed }
-        let ctx = codexContext[path] ?? ("", "", "")
-        let sessionId = ctx.sessionId.isEmpty ? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent : ctx.sessionId
-        let cwd = ctx.cwd.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : ctx.cwd
-        let cached = int(last["cached_input_tokens"]) ?? 0
-        let cacheWrite = int(last["cache_write_input_tokens"]) ?? 0
+              let inputAll = int(last["input_tokens"]), let rawOutput = int(last["output_tokens"]),
+              inputAll >= 0, rawOutput >= 0 else { return .malformed }
+        let sessionId = context.sessionId.isEmpty ? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent : context.sessionId
+        let cwd = context.cwd.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : context.cwd
         let ts = Int(date.timeIntervalSince1970)
+        let total = totals(info["total_token_usage"])
+        let legacyKey = "c:\(sessionId):\(ts):\(inputAll):\(rawOutput)"
+        let key = total.map { "c2:\(sessionId):\(stamp):\($0.map(String.init).joined(separator: ":"))" } ?? legacyKey
+        if key != legacyKey { codexCleanupKeys.insert(legacyKey) }
+        if let total, total == context.totals {
+            // The CLI sometimes emits the same cumulative counter again
+            // alongside quota changes. It represents no additional request.
+            if let last = context.lastKey, key != last { codexCleanupKeys.insert(key) }
+            return .skip
+        }
+        if let total { context.totals = total }
+        context.lastKey = key
+        if let model = payload["model"] as? String, !model.isEmpty { context.model = model }
+        codexContext[path] = context
+        let cached = min(inputAll, max(0, int(last["cached_input_tokens"]) ?? 0))
+        let cacheWrite = min(inputAll - cached, max(0, int(last["cache_write_input_tokens"]) ?? 0))
+        let reasoning = max(0, int(last["reasoning_output_tokens"]) ?? 0)
+        let output = rawOutput + ((info["last_usage_includes_reasoning"] as? Bool) == false ? reasoning : 0)
         guard inputAll + output > 0 else { return .skip }
         return .event(UsageEvent(
-            ts: ts, sessionId: sessionId,
-            dedupeKey: "c:\(sessionId):\(ts):\(inputAll):\(output)",
+            ts: ts, sessionId: sessionId, dedupeKey: key,
             project: projectRoot(for: cwd, folder: ""), cwd: cwd, branch: nil,
-            model: ctx.model.isEmpty ? "codex" : ctx.model,
-            input: max(0, inputAll - cached), output: output, cacheRead: cached, cacheWrite: cacheWrite,
-            ccVersion: nil))
+            model: context.model.isEmpty ? "codex" : context.model,
+            input: max(0, inputAll - cached - cacheWrite), output: output,
+            cacheRead: cached, cacheWrite: cacheWrite, ccVersion: nil))
     }
 
     private func int(_ any: Any?) -> Int? {
@@ -377,14 +446,11 @@ final class CostIndexer {
     }
 
     private static func contains(_ haystack: UnsafeBufferPointer<UInt8>, _ needle: [UInt8]) -> Bool {
-        guard haystack.count >= needle.count else { return false }
-        let last = haystack.count - needle.count
-        for i in 0...last where haystack[i] == needle[0] {
-            var match = true
-            for j in 1..<needle.count where haystack[i + j] != needle[j] { match = false; break }
-            if match { return true }
+        guard haystack.count >= needle.count, let start = haystack.baseAddress, !needle.isEmpty else { return false }
+        return needle.withUnsafeBufferPointer { marker in
+            guard let bytes = marker.baseAddress else { return false }
+            return memmem(start, haystack.count, bytes, marker.count) != nil
         }
-        return false
     }
 
     // MARK: Project grouping

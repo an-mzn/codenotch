@@ -24,8 +24,53 @@ struct CompactSpendPeriod: Hashable {
         resetsAt = Int(reset.timeIntervalSince1970.rounded(.up))
     }
 
+    var durationSeconds: Int { resetsAt - startsAt }
+
     func end(at now: Date = Date()) -> Int {
         min(resetsAt - 1, Int(now.timeIntervalSince1970))
+    }
+}
+
+/// An observed dollar equivalent and a forecast of the remainder. The
+/// historical median is weighted by recency and how much of a cycle was
+/// actually consumed. The current cycle takes over as its sample grows.
+struct CompactAllowanceEstimate: Equatable {
+    let spentUSD: Double?
+    let remainingUSD: Double?
+    let historicalCycles: Int
+    let priceCoverage: Double
+
+    static func calculate(spend: CompactSpendBreakdown, fraction: Double?,
+                          history: [HistoricalAllowanceCapacity], now: Int) -> CompactAllowanceEstimate {
+        let spent = spend.reliableSpend ?? (spend.totalTokens == 0 && fraction == 0 ? 0 : nil)
+        let comparable = history.filter { $0.usd.isFinite && $0.usd > 0 && $0.fraction >= 0.20 }
+        let weighted = comparable.map { sample in
+            (usd: sample.usd, weight: sample.fraction * pow(0.5, Double(max(0, now - sample.observedAt)) / (14 * 86_400)))
+        }.sorted { $0.usd < $1.usd }
+        let midpoint = weighted.reduce(0) { $0 + $1.weight } / 2
+        var cumulative = 0.0
+        let historical = weighted.first { sample in
+            cumulative += sample.weight
+            return cumulative >= midpoint
+        }?.usd
+        var remaining: Double?
+        if let fraction, fraction.isFinite, (0...1).contains(fraction) {
+            if fraction >= 1 {
+                remaining = 0
+            } else {
+                let liveCapacity = fraction >= 0.03 && (spent ?? 0) > 0 ? spent.map { $0 / fraction } : nil
+                let capacity: Double?
+                if let historical, let liveCapacity {
+                    let liveWeight = min(1, max(0, (fraction - 0.03) / 0.62))
+                    capacity = historical * (1 - liveWeight) + liveCapacity * liveWeight
+                } else {
+                    capacity = liveCapacity ?? historical
+                }
+                remaining = capacity.map { max(0, $0 * (1 - fraction)) }
+            }
+        }
+        return CompactAllowanceEstimate(spentUSD: spent, remainingUSD: remaining,
+                                        historicalCycles: comparable.count, priceCoverage: spend.coverage)
     }
 }
 
@@ -46,7 +91,9 @@ final class CostModel: ObservableObject {
         case ready
     }
 
-    @Published private(set) var compactSpendUSD: Double?
+    @Published private(set) var compactEstimate: CompactAllowanceEstimate?
+    private var compactUsedFraction: Double?
+    private var compactPlan = "unknown"
     @Published private(set) var compactSpendPeriod: CompactSpendPeriod?
     private var compactSpendGeneration = 0
     private var reloadGeneration = 0
@@ -127,10 +174,27 @@ final class CostModel: ObservableObject {
     /// credit cap of a Business seat.
     func observe(_ snapshots: [ProviderSnapshot]) {
         guard let store, let snap = snapshots.first(where: { $0.id == account.id }) else { return }
+        let plan = snap.plan ?? account.planTier ?? "unknown"
+        let planKey = account.provider == "codex" ? CodexPlan.catalogKey(plan) : plan
         if let current = compactSpendPeriod {
-            requestCompactSpend(for: snap.windows.first(where: { $0.id == current.windowID }))
+            requestCompactSpend(for: snap.windows.first(where: { $0.id == current.windowID }), plan: planKey)
         } else if UserDefaults.standard.bool(forKey: "compactAIHover") {
-            requestCompactSpend(for: snap.headline)
+            requestCompactSpend(for: snap.headline, plan: planKey)
+        }
+        let now = Date()
+        let compactReadings: [(CompactSpendPeriod, Double)] = snap.status == .ok ? snap.windows.compactMap { window in
+            guard let period = CompactSpendPeriod(window: window, now: now),
+                  let fraction = window.usedFraction else { return nil }
+            return (period, fraction)
+        } : []
+        let timestamp = Int(now.timeIntervalSince1970)
+        if !compactReadings.isEmpty {
+            Task.detached(priority: .utility) {
+                for (period, fraction) in compactReadings {
+                    store.recordCompactAllowance(period, plan: planKey, fraction: fraction, at: timestamp)
+                }
+                await MainActor.run { self.refreshCompactSpend() }
+            }
         }
         let samples: [(window: CostWindow, pct: Double, resetsAt: Date?)] = snap.windows.compactMap { w in
             guard let f = w.usedFraction else { return nil }
@@ -250,29 +314,42 @@ final class CostModel: ObservableObject {
         }
     }
 
-    func requestCompactSpend(for window: LimitWindow?) {
+    func requestCompactSpend(for window: LimitWindow?, plan: String? = nil) {
         let period = CompactSpendPeriod(window: window)
-        guard compactSpendPeriod != period else { return }
+        let fraction = window?.usedFraction
+        let rawPlan = plan ?? account.planTier ?? "unknown"
+        let key = account.provider == "codex" ? CodexPlan.catalogKey(rawPlan) : rawPlan
+        guard compactSpendPeriod != period || compactUsedFraction != fraction || compactPlan != key else { return }
+        let sameCycle: Bool
+        if let old = compactSpendPeriod, let new = period {
+            sameCycle = old.windowID == new.windowID && old.durationSeconds == new.durationSeconds
+                && abs(old.resetsAt - new.resetsAt) <= CostStore.resetJitter
+        } else {
+            sameCycle = compactSpendPeriod == period
+        }
+        if !sameCycle || compactPlan != key { compactEstimate = nil }
         compactSpendPeriod = period
-        compactSpendUSD = nil
+        compactUsedFraction = fraction
+        compactPlan = key
         refreshCompactSpend()
     }
 
     private func refreshCompactSpend() {
         compactSpendGeneration += 1
         let generation = compactSpendGeneration
-        guard UserDefaults.standard.bool(forKey: "compactAIHover"),
-              let store, let period = compactSpendPeriod,
+        guard let store, let period = compactSpendPeriod,
               period.resetsAt > Int(Date().timeIntervalSince1970) else { return }
-        // Prices are already denominated in USD. Do not use the Mac's local
-        // exchange rate for this particular reading.
         let pricer = Pricer(prices: PriceTable.shared.prices, rate: 1)
         let through = period.end()
+        let fraction = compactUsedFraction
+        let plan = compactPlan
         Task.detached(priority: .utility) {
-            let spent = store.compactSpend(from: period.startsAt, to: through, pricer: pricer)
+            let spend = store.compactSpendBreakdown(from: period.startsAt, to: through, pricer: pricer)
+            let history = store.compactHistoricalCapacities(for: period, plan: plan, now: through, pricer: pricer)
+            let estimate = CompactAllowanceEstimate.calculate(spend: spend, fraction: fraction, history: history, now: through)
             await MainActor.run {
                 guard self.compactSpendGeneration == generation, self.compactSpendPeriod == period else { return }
-                self.compactSpendUSD = spent
+                if self.compactEstimate != estimate { self.compactEstimate = estimate }
             }
         }
     }
@@ -297,6 +374,7 @@ enum CostModels {
     /// Fires whenever any model's rows or expansion change (panel re-measures).
     static let anyChange = PassthroughSubject<Void, Never>()
     private static var subs: [String: [AnyCancellable]] = [:]
+    private static var priceUpdates: AnyCancellable?
 
     static var all: [CostModel] {
         CostAccountStore.shared.accounts.compactMap { model(for: $0.id) }
@@ -311,8 +389,13 @@ enum CostModels {
         guard let a = CostAccountStore.shared.account(accountID) else { return nil }
         let m = CostModel(account: a)
         byAccount[accountID] = m
+        if priceUpdates == nil {
+            priceUpdates = PriceTable.shared.$prices.dropFirst().receive(on: RunLoop.main).sink { _ in
+                byAccount.values.forEach { $0.reload() }
+            }
+        }
         subs[accountID] = [
-            m.$compactSpendUSD.dropFirst().sink { _ in anyChange.send() },
+            m.$compactEstimate.dropFirst().sink { _ in anyChange.send() },
             m.$rows.dropFirst().sink { _ in anyChange.send() },
             m.$isExpanded.dropFirst().sink { _ in anyChange.send() },
         ]
