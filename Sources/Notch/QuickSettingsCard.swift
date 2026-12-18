@@ -8,8 +8,10 @@ struct QuickSettingsCard: View {
     @ObservedObject var preferences: Preferences
     let snapshots: [ProviderSnapshot]
     let onClose: () -> Void
+    let onSave: ((Draft) -> Void)?
     let onAdvanced: () -> Void
     @State private var tab: Tab = .sidebar
+    @State private var hoveredTab: Tab?
     @State private var draft: Draft
     @State private var costsRevision = 0
     @ObservedObject private var prices = PriceTable.shared
@@ -62,10 +64,12 @@ struct QuickSettingsCard: View {
     }
 
     init(preferences: Preferences, snapshots: [ProviderSnapshot],
-         onClose: @escaping () -> Void, onAdvanced: @escaping () -> Void, initialTab: Tab = .sidebar) {
+         onClose: @escaping () -> Void, onSave: ((Draft) -> Void)? = nil,
+         onAdvanced: @escaping () -> Void, initialTab: Tab = .sidebar) {
         self.preferences = preferences
         self.snapshots = snapshots
         self.onClose = onClose
+        self.onSave = onSave
         self.onAdvanced = onAdvanced
         _draft = State(initialValue: Draft(preferences))
         _tab = State(initialValue: initialTab)
@@ -81,21 +85,28 @@ struct QuickSettingsCard: View {
                     } label: {
                         Text(L10n.t("\(option.rawValue)"))
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.white.opacity(tab == option ? 1 : 0.48))
+                            .foregroundStyle(.white.opacity((hoveredTab ?? tab) == option ? 1 : 0.48))
+                            .animation(.easeInOut(duration: 0.16), value: hoveredTab)
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(tab == option ? .isSelected : [])
+                    .onHover { hovering in
+                        if hovering { hoveredTab = option }
+                        else if hoveredTab == option { hoveredTab = nil }
+                    }
                 }
                 Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 24, height: 24)
-                        .background(.white.opacity(0.1), in: Circle())
+                QuickSettingsHover { hovering in
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.white.opacity(hovering ? 1 : 0.75))
+                            .frame(width: 24, height: 24)
+                            .background(.white.opacity(hovering ? 0.21 : 0.1), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.t("Close"))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.t("Close"))
             }
 
             if tab == .sidebar {
@@ -110,29 +121,37 @@ struct QuickSettingsCard: View {
             Spacer(minLength: 0)
 
             HStack {
-                Button(action: onAdvanced) {
-                    HStack(spacing: 5) {
-                        Text(L10n.t("Advanced"))
-                        Image(systemName: "arrow.up.right").font(.system(size: 9))
+                QuickSettingsHover { hovering in
+                    Button(action: onAdvanced) {
+                        HStack(spacing: 5) {
+                            Text(L10n.t("Advanced"))
+                            Image(systemName: "arrow.up.right").font(.system(size: 9))
+                        }
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(hovering ? 1 : 0.75))
                     }
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
                 Spacer()
             }
-            Button {
-                onClose()
-                draft.apply(to: preferences)
-            } label: {
-                Text(L10n.t("Save changes"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.black)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 32)
-                    .background(.white, in: Capsule())
+            QuickSettingsHover { hovering in
+                Button {
+                    if let onSave {
+                        onSave(draft)
+                    } else {
+                        onClose()
+                        draft.apply(to: preferences)
+                    }
+                } label: {
+                    Text(L10n.t("Save changes"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background(.white.opacity(hovering ? 0.86 : 1), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -170,19 +189,21 @@ struct QuickSettingsCard: View {
                 .foregroundStyle(.white.opacity(0.66))
             HStack(spacing: 2) {
                 ForEach(options, id: \.self) { option in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) { choose(option) }
-                    } label: {
-                        Text(title(option))
-                            .font(.system(size: 11, weight: selected == option ? .medium : .regular))
-                            .foregroundStyle(.white.opacity(selected == option ? 1 : 0.66))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 24)
-                            .background(.white.opacity(selected == option ? 0.19 : 0),
-                                        in: RoundedRectangle(cornerRadius: 7))
+                    QuickSettingsHover { hovering in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) { choose(option) }
+                        } label: {
+                            Text(title(option))
+                                .font(.system(size: 11, weight: selected == option ? .medium : .regular))
+                                .foregroundStyle(.white.opacity(selected == option || hovering ? 1 : 0.66))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 24)
+                                .background(.white.opacity(selected == option ? (hovering ? 0.25 : 0.19) : (hovering ? 0.09 : 0)),
+                                            in: RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected == option ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected == option ? .isSelected : [])
                 }
             }
             .padding(3)
@@ -191,27 +212,30 @@ struct QuickSettingsCard: View {
     }
 
     private func toggle(_ title: String, value: Binding<Bool>) -> some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.14)) { value.wrappedValue.toggle() }
-        } label: {
-            HStack {
-                Text(title).font(.system(size: 11))
-                Spacer()
-                Capsule()
-                    .fill(.white.opacity(value.wrappedValue ? 0.33 : 0.12))
-                    .frame(width: 30, height: 17)
-                    .overlay(alignment: value.wrappedValue ? .trailing : .leading) {
-                        Circle()
-                            .fill(.white.opacity(value.wrappedValue ? 1 : 0.65))
-                            .frame(width: 13, height: 13)
-                            .padding(2)
-                    }
+        QuickSettingsHover { hovering in
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) { value.wrappedValue.toggle() }
+            } label: {
+                HStack {
+                    Text(title).font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(hovering ? 1 : 0.83))
+                    Spacer()
+                    Capsule()
+                        .fill(.white.opacity(value.wrappedValue ? (hovering ? 0.42 : 0.33) : (hovering ? 0.21 : 0.12)))
+                        .frame(width: 30, height: 17)
+                        .overlay(alignment: value.wrappedValue ? .trailing : .leading) {
+                            Circle()
+                                .fill(.white.opacity(value.wrappedValue || hovering ? 1 : 0.65))
+                                .frame(width: 13, height: 13)
+                                .padding(2)
+                        }
+                }
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(value.wrappedValue ? L10n.t("On") : L10n.t("Off"))
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(value.wrappedValue ? L10n.t("On") : L10n.t("Off"))
     }
 
     private var tokenCosts: some View {
@@ -277,5 +301,20 @@ struct QuickSettingsCard: View {
                 CostModels.model(for: account.id)?.requestCompactSpend(for: account.headline)
             }
         }
+    }
+}
+
+
+/// Hover feedback changes the control's existing paint and lettering so the
+/// settings surface never grows outlines or detached selection indicators.
+private struct QuickSettingsHover<Content: View>: View {
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let content: (Bool) -> Content
+
+    var body: some View {
+        content(hovering)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: hovering)
+            .onHover { hovering = $0 }
     }
 }

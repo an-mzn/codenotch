@@ -53,6 +53,8 @@ final class NotchWindowController {
     private var cancellables = Set<AnyCancellable>()
     private var mouseMonitors: [Any] = []
     private var clearHoverWork: DispatchWorkItem?
+    private var quickSettingsCloseWork: DispatchWorkItem?
+    private var quickSettingsCompletion: (() -> Void)?
     /// Interactive macOS screen selection runs in this system UI process.
     /// No screen recording or global keyboard monitoring permission is needed.
     var screenshotIsActive: () -> Bool = {
@@ -225,7 +227,7 @@ final class NotchWindowController {
     /// When a full-screen app or overlapping window is active on the current space, auto-folds the notch.
     /// When returning to a non-overlapping desktop space with `isAlwaysOn`, restores the unfolded state.
     func handleActiveSpaceOrAppChange() {
-        if model.quickSettingsOpen { return }
+        if model.quickSettingsActive { return }
         if retainScreenshotHover() { return }
         if shouldFoldForActiveAppOrWindow && !model.isPinned {
             if let panel {
@@ -249,7 +251,7 @@ final class NotchWindowController {
 
     /// Immediately folds the notch and clears pending hover timers when a full-screen app takes focus.
     func foldForFullScreen() {
-        if model.quickSettingsOpen { return }
+        if model.quickSettingsActive { return }
         if retainScreenshotHover() { return }
         if let peekUntil, peekUntil > Date() { return }
         foldWork?.cancel()
@@ -456,6 +458,9 @@ final class NotchWindowController {
 
     func stop() {
         setPointing(false)
+        quickSettingsCloseWork?.cancel()
+        quickSettingsCloseWork = nil
+        quickSettingsCompletion = nil
         peekUntil = nil
         peekWork?.cancel()
         foldWork?.cancel()
@@ -527,7 +532,7 @@ final class NotchWindowController {
             panel.isCompactRingClick = { [weak self] point in
                 guard let self, let panel = self.panel else { return false }
                 let local = CGPoint(x: point.x, y: panel.frame.height - point.y)
-                return self.model.isExpanded && !self.model.quickSettingsOpen && self.notchRect.contains(local)
+                return self.model.isExpanded && !self.model.quickSettingsActive && self.notchRect.contains(local)
                     && self.cursorGeometry.cellIndex(at: local).map(self.model.supportsCompactHover(at:)) == true
             }
             panel.onDoubleClick = { [weak self] point in self?.handleDoubleClick(at: point) }
@@ -1560,7 +1565,7 @@ final class NotchWindowController {
     /// moving the system pointer or posting mouse events.
     func cursorMoved(at local: CGPoint) {
         guard let panel, !isOptionDragging, visibility != .hidden else { return }
-        if model.quickSettingsOpen {
+        if model.quickSettingsActive {
             let geometry = cursorGeometry
             let overGear = geometry.isOverHandle(local)
             model.isHoveringSettings = overGear
@@ -1705,7 +1710,7 @@ final class NotchWindowController {
             return
         }
 
-        if model.quickSettingsOpen { return }
+        if model.quickSettingsActive { return }
         // An update offered holds it open until it is answered.
         if model.updatePrompt != nil && visibility != .edgeHover { return }
         // A peek holds the notch open for its own duration; only after that
@@ -1818,6 +1823,12 @@ final class NotchWindowController {
             closeQuickSettings()
             return
         }
+        quickSettingsCloseWork?.cancel()
+        quickSettingsCloseWork = nil
+        // Finishing a pending save before reopening keeps the new draft current.
+        let completion = quickSettingsCompletion
+        quickSettingsCompletion = nil
+        completion?()
         foldWork?.cancel()
         foldWork = nil
         clearHoverWork?.cancel()
@@ -1825,7 +1836,7 @@ final class NotchWindowController {
         withAnimation(NotchMotion.compactTravel) {
             model.isExpanded = true
             model.hoveredIndex = nil
-            model.quickSettingsOpen = true
+            model.quickSettingsPhase = .open
         }
         onLook?()
         updateInteractiveRects()
@@ -1836,14 +1847,51 @@ final class NotchWindowController {
         onOpenSettings?()
     }
 
-    func closeQuickSettings() {
+    func saveQuickSettings(_ draft: QuickSettingsCard.Draft) {
+        guard let preferences = model.quickSettingsPreferences else { return }
+        closeQuickSettings(completion: { draft.apply(to: preferences) })
+    }
+
+    func closeQuickSettings(completion: (() -> Void)? = nil) {
         guard model.quickSettingsOpen else { return }
-        withAnimation(NotchMotion.compactTravel) { model.quickSettingsOpen = false }
-        updateInteractiveRects()
-        // Re-evaluate after the same contour has returned to the rings.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
-            self?.cursorMoved()
+        quickSettingsCompletion = completion
+        // Clear the controls against an opaque, stationary silhouette before
+        // changing its geometry. The black surface is held through retraction.
+        withAnimation(NotchMotion.quickSettingsTextHide) {
+            model.quickSettingsPhase = .clearingText
         }
+        updateInteractiveRects()
+        scheduleQuickSettingsClose(after: NotchMotion.quickSettingsTextClear) { controller in
+            withAnimation(NotchMotion.compactTravel) {
+                controller.model.quickSettingsPhase = .retracting
+            }
+            controller.scheduleQuickSettingsClose(after: NotchMotion.quickSettingsRetraction) { controller in
+                withAnimation(NotchMotion.quickSettingsRingsIn) {
+                    controller.model.quickSettingsPhase = .revealingRings
+                }
+                controller.scheduleQuickSettingsClose(after: NotchMotion.quickSettingsRingReveal) { controller in
+                    controller.model.quickSettingsPhase = .closed
+                    let completion = controller.quickSettingsCompletion
+                    controller.quickSettingsCompletion = nil
+                    completion?()
+                    controller.cursorMoved()
+                }
+            }
+        }
+    }
+
+    private func scheduleQuickSettingsClose(after delay: TimeInterval,
+                                             perform action: @escaping (NotchWindowController) -> Void) {
+        quickSettingsCloseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.quickSettingsCloseWork = nil
+                action(self)
+            }
+        }
+        quickSettingsCloseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func handleClick(at locationInWindow: CGPoint) {
@@ -1865,7 +1913,7 @@ final class NotchWindowController {
             toggleQuickSettings()
             return
         }
-        if model.quickSettingsOpen { return }
+        if model.quickSettingsActive { return }
         // A peek is a question — "this one just finished, do you want it?" —
         // and the click that follows is the answer. It outranks pinning and
         // refetching for as long as the offer stands, and for no longer.

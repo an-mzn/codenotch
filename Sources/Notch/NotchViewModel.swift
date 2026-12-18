@@ -191,7 +191,18 @@ final class NotchViewModel: ObservableObject {
     /// route that only needs SwiftUI's own gesture recognition to work.
     var onOpenSettings: (() -> Void)?
     var quickSettingsPreferences: Preferences?
-    @Published var quickSettingsOpen = false
+    enum QuickSettingsPhase {
+        case closed, open, clearingText, retracting, revealingRings
+
+        var isActive: Bool { self != .closed }
+        var isExpanded: Bool { self == .open || self == .clearingText }
+        var showsSurface: Bool { self == .open || self == .clearingText || self == .retracting }
+    }
+
+    @Published var quickSettingsPhase: QuickSettingsPhase = .closed
+    var quickSettingsOpen: Bool { quickSettingsPhase == .open }
+    var quickSettingsActive: Bool { quickSettingsPhase.isActive }
+    var onSaveQuickSettings: ((QuickSettingsCard.Draft) -> Void)?
     var onCloseQuickSettings: (() -> Void)?
     var onAdvancedSettings: (() -> Void)?
     /// An update offered in the notch, and how far along taking it is — see

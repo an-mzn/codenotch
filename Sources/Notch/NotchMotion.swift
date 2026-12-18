@@ -57,6 +57,12 @@ enum NotchMotion {
     static let compactTextReveal = Animation.easeOut(duration: 0.15).delay(0.18)
     static let compactTextHide = Animation.linear(duration: 0.05)
 
+    static let quickSettingsTextClear: TimeInterval = 0.07
+    static let quickSettingsRetraction: TimeInterval = 0.30
+    static let quickSettingsRingReveal: TimeInterval = 0.10
+    static let quickSettingsTextHide = Animation.easeOut(duration: quickSettingsTextClear)
+    static let quickSettingsRingsIn = Animation.easeOut(duration: quickSettingsRingReveal)
+
     /// Contents changing inside something that is already moving. Short, and an
     /// ease rather than a spring — a spring on a crossfade has nothing to
     /// overshoot and just arrives late.

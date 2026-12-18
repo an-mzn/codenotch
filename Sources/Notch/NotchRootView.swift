@@ -58,7 +58,7 @@ struct NotchRootView: View {
                     // Outside the notch and outside its clip: the orb hangs past
                     // the end of the shape, tucked into the corner the far flare
                     // makes.
-                    SettingsOrb(isHovered: model.isHoveringSettings || model.quickSettingsOpen,
+                    SettingsOrb(isHovered: model.isHoveringSettings || model.quickSettingsActive,
                                         edge: model.edge,
                                         convex: model.orbHugsCorner,
                                         arcRadius: model.orbArcRadiusInOrbSpace,
@@ -434,7 +434,7 @@ struct NotchRootView: View {
             // notch has the app either side of it, not that every number is
             // printed twice.
             .overlay(alignment: contentAlignment) {
-                if wing.carriesCells { cells.opacity(model.quickSettingsOpen ? 0 : 1) }
+                if wing.carriesCells { cells.opacity(model.quickSettingsPhase.showsSurface ? 0 : 1) }
             }
             .overlay(alignment: wing.onTheLeft ? .topTrailing : .topLeading) {
                 if !wing.carriesCells { readingAcross(wing) }
@@ -540,7 +540,7 @@ struct NotchRootView: View {
         let flare = max(18, model.flare * scale)
         let expandedLead = min(wing.lead, along - length / 2 - flare)
         let expandedEnd = max(wing.lead + wing.length, along + length / 2 + flare)
-        let body = model.quickSettingsOpen
+        let body = model.quickSettingsPhase.isExpanded
             ? place.rect(along: expandedLead, across: -Self.bezelBleed,
                          length: expandedEnd - expandedLead, depth: depth + 20 + Self.bezelBleed)
             : place.rect(along: wing.lead, across: -Self.bezelBleed,
@@ -550,19 +550,25 @@ struct NotchRootView: View {
         shape.bezelHidden = Self.bezelBleed / scale
         let silhouette = PlacedNotchSilhouette(shape: shape, body: body, scale: scale)
         return ZStack {
+            // The opaque paint persists while the controls disappear and the
+            // silhouette travels back to its original dimensions.
+            Color.black.opacity(model.quickSettingsPhase.showsSurface ? 1 : 0)
             if model.quickSettingsOpen {
-                Color.black
                 QuickSettingsCard(preferences: preferences, snapshots: model.snapshots,
                                   onClose: { model.onCloseQuickSettings?() },
+                                  onSave: { draft in model.onSaveQuickSettings?(draft) },
                                   onAdvanced: { model.onAdvancedSettings?() })
                     .frame(width: card.width, height: card.height)
                     .position(x: card.midX, y: card.midY)
-                    .transition(.opacity.animation(NotchMotion.compactTextReveal))
+                    .transition(.asymmetric(
+                        insertion: .opacity.animation(motion(NotchMotion.compactTextReveal)),
+                        removal: .opacity.animation(motion(NotchMotion.quickSettingsTextHide))
+                    ))
             }
         }
         .frame(width: place.panelSize.width, height: place.panelSize.height)
         .clipShape(silhouette)
-        .animation(motion(NotchMotion.compactTravel), value: model.quickSettingsOpen)
+        .animation(motion(NotchMotion.compactTravel), value: model.quickSettingsPhase.isExpanded)
         .allowsHitTesting(model.quickSettingsOpen)
     }
 
@@ -614,7 +620,7 @@ struct NotchRootView: View {
         let geometry = CursorGeometry(model: model, placement: place)
         return ZStack {
             Palette.notch
-            if model.isExpanded, !model.quickSettingsOpen, model.updatePrompt == nil, model.activeResetAlert == nil,
+            if model.isExpanded, !model.quickSettingsActive, model.updatePrompt == nil, model.activeResetAlert == nil,
                let index = model.hoveredIndex, let snapshot = model.hoveredSnapshot,
                let rect = geometry.compactHoverRect(index: index) {
                 CompactAIHoverCard(snapshot: snapshot, edge: model.edge, drawsBackground: false)

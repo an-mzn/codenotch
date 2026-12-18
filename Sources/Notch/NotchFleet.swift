@@ -612,6 +612,7 @@ final class NotchFleet {
         controller.model.quickSettingsPreferences = quickSettingsPreferences
         controller.model.onOpenSettings = { [weak controller] in controller?.toggleQuickSettings() }
         controller.model.onCloseQuickSettings = { [weak controller] in controller?.closeQuickSettings() }
+        controller.model.onSaveQuickSettings = { [weak controller] draft in controller?.saveQuickSettings(draft) }
         controller.model.onAdvancedSettings = { [weak controller] in controller?.openAdvancedSettings() }
         controller.model.onFocusSession = onFocusSession
         controller.model.onUpdateChoice = { [weak self] in self?.onUpdateChoice?($0) }

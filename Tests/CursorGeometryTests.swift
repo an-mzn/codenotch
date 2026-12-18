@@ -591,6 +591,65 @@ final class CursorGeometryTests: XCTestCase {
         XCTAssertTrue(preferences.compactAIHover)
     }
 
+    func testQuickSettingsClearsTextBeforeRetractingAndRevealingRings() async throws {
+        let (controller, _) = try foldedController()
+        defer { controller.stop() }
+        let suite = "quick-settings-motion-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = Preferences(defaults: defaults)
+        controller.model.quickSettingsPreferences = preferences
+        controller.model.surfaceStyle = .solid
+        controller.apply(.edgeHover)
+        controller.toggleQuickSettings()
+        var draft = QuickSettingsCard.Draft(preferences)
+        let previousSize = preferences.notchSize
+        draft.size = previousSize == .small ? .large : .small
+        draft.customSize = false
+        controller.saveQuickSettings(draft)
+
+        XCTAssertEqual(controller.model.quickSettingsPhase, .clearingText)
+        XCTAssertTrue(controller.model.quickSettingsPhase.isExpanded)
+        XCTAssertTrue(controller.model.quickSettingsPhase.showsSurface)
+        XCTAssertFalse(controller.model.quickSettingsOpen)
+        XCTAssertEqual(preferences.notchSize, previousSize)
+        controller.cursorMoved(at: CGPoint(x: -100, y: -100))
+        XCTAssertFalse(controller.foldScheduledForTesting)
+
+        let frame = try XCTUnwrap(controller.panelFrameForTesting)
+        let rect = geometry(controller.model, size: frame.size).quickSettingsRect
+        let renderer = ImageRenderer(content: NotchRootView(model: controller.model)
+            .frame(width: frame.width, height: frame.height)
+            .environment(\.colorScheme, .dark))
+        renderer.scale = 2
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+        // The formerly text-filled centre is now opaque black before the
+        // outline moves; no part of the settings card can float over desktop.
+        let pixel = try XCTUnwrap(bitmap.colorAt(x: Int(rect.midX * 2), y: Int(rect.midY * 2)))
+        let rgb = try XCTUnwrap(pixel.usingColorSpace(.deviceRGB))
+        XCTAssertGreaterThan(rgb.alphaComponent, 0.99)
+        XCTAssertLessThan(rgb.redComponent + rgb.greenComponent + rgb.blueComponent, 0.03)
+
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertEqual(controller.model.quickSettingsPhase, .retracting)
+        XCTAssertFalse(controller.model.quickSettingsPhase.isExpanded)
+        XCTAssertTrue(controller.model.quickSettingsPhase.showsSurface)
+        XCTAssertEqual(preferences.notchSize, previousSize)
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertTrue(controller.model.quickSettingsActive)
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertEqual(controller.model.quickSettingsPhase, .closed)
+        XCTAssertFalse(controller.model.quickSettingsPhase.showsSurface)
+        XCTAssertEqual(preferences.notchSize, draft.size)
+
+        // A quick second gear press during closing should cancel that close.
+        controller.toggleQuickSettings()
+        controller.closeQuickSettings()
+        controller.toggleQuickSettings()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(controller.model.quickSettingsOpen)
+    }
+
     func testScreenshotSelectionRetainsHoverUntilCaptureEnds() throws {
         let (controller, _) = try foldedController()
         defer { controller.stop() }
